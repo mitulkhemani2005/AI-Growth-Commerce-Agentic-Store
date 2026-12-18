@@ -31,7 +31,7 @@ class Settings:
     dashscope_api_key: str = os.getenv("DASHSCOPE_API_KEY", "").strip()
 
     # ---------- 默认模型 ----------
-    default_llm_model: str = os.getenv("DEFAULT_LLM_MODEL", "ollama/qwen2.5:7b").strip()
+    default_llm_model: str = os.getenv("DEFAULT_LLM_MODEL", "ollama/qwen3:0.6b").strip()
 
     @property
     def has_any_llm_key(self) -> bool:

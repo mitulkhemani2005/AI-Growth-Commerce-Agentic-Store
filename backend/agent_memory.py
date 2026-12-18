@@ -1,3 +1,4 @@
+from backend.async_store import AsyncJSONStore
 from backend.config import DATA_DIR, env_bool
 """
 Hybrid Layered Memory System for AI Agents
@@ -17,11 +18,11 @@ Hybrid Layered Memory System for AI Agents
 
 Usage in agents:
     from backend.agent_memory import memory_manager
-    ctx = memory_manager.build_context_package("CEO Agent", current_prompt)
-    past_messages = memory_manager.get_recent_messages("CEO Agent", limit=8)
-    memory_manager.add_turn("CEO Agent", "user", prompt)
-    memory_manager.add_turn("CEO Agent", "assistant", reply)
-    memory_manager.record_episode("CEO Agent", action="restock_approved", outcome="...", reward=1.0)
+    ctx = memory_manager.build_context_package("CEO", current_prompt)
+    past_messages = memory_manager.get_recent_messages("CEO", limit=8)
+    memory_manager.add_turn("CEO", "user", prompt)
+    memory_manager.add_turn("CEO", "assistant", reply)
+    memory_manager.record_episode("CEO", action="restock_approved", outcome="...", reward=1.0)
 """
 
 import os
@@ -446,20 +447,14 @@ class MemoryManager:
             os.makedirs(DATA_DIR, exist_ok=True)
             with self._lock:
                 data = {name: mem.to_dict() for name, mem in self._memories.items()}
-            tmp_path = MEMORY_FILE + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-            os.replace(tmp_path, MEMORY_FILE)
+            AsyncJSONStore(MEMORY_FILE, dict).set(data)
             self._last_save = time.time()
         except Exception as e:
             print(f"[MemoryManager] Save failed: {e}", flush=True)
 
     def _load_from_disk(self):
-        if not os.path.exists(MEMORY_FILE):
-            return
         try:
-            with open(MEMORY_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = AsyncJSONStore(MEMORY_FILE, dict).get()
             with self._lock:
                 for agent_name, d in data.items():
                     mem = AgentMemory(agent_name)

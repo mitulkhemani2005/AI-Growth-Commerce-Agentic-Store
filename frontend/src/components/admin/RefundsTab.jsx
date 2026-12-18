@@ -18,7 +18,7 @@ export default function RefundsTab() {
     try {
       const res = await api.adminCancelOrder(orderId, 'Store Owner Admin Evaluation', force);
       if (res.success) {
-        showToast(res.message || `Order ${orderId} refunded and inventory restocked!`, 'success');
+        showToast(res.pending ? "Refund awaiting gateway confirmation." : res.message || `Order ${orderId} refunded and inventory restocked!`, 'success');
         await Promise.all([loadAllAdminData(), refreshCatalog()]);
       } else {
         showToast(res.error || 'Refund evaluation failed', 'error');
@@ -104,7 +104,7 @@ export default function RefundsTab() {
                       ₹{Number(ord.total || 0).toFixed(2)}
                     </td>
                     <td>
-                      {!isRefunded ? (
+                      {['pending','review'].includes(ord.refund_status) ? 'Awaiting review' : !isRefunded ? (
                         <div style={{ display: 'flex', gap: '0.4rem' }}>
                           <button
                             className="action-btn"

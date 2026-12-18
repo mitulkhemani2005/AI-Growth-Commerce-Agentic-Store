@@ -5,13 +5,36 @@ import { useAdmin } from '../../context/AdminContext';
 import { api } from '../../api/client';
 
 export default function InventoryTab() {
-  const { catalog, refreshCatalog, showToast } = useStore();
-  const { setIsAddProductModalOpen, setIsBulkPriceModalOpen } = useAdmin();
+  const { refreshCatalog, showToast } = useStore();
+  const { ownerCatalog: catalog, restockPolicy, setRestockPolicy, loadAllAdminData,
+    setIsAddProductModalOpen, setIsBulkPriceModalOpen } = useAdmin();
 
   const [editingId, setEditingId] = useState(null);
   const [editStock, setEditStock] = useState('');
   const [editPrice, setEditPrice] = useState('');
   const [editBasePrice, setEditBasePrice] = useState('');
+  const [stockLimits, setStockLimits] = useState(null);
+  const [savingLimits, setSavingLimits] = useState(false);
+  const limits = stockLimits ?? restockPolicy;
+
+  const saveLimits = async event => {
+    event.preventDefault();
+    const { minimum, maximum } = limits;
+    if (Number(minimum) > Number(maximum)) {
+      showToast('Minimum stock cannot exceed maximum stock.', 'error');
+      return;
+    }
+    setSavingLimits(true);
+    try {
+      setRestockPolicy(await api.updateRestockPolicy(Number(minimum), Number(maximum)));
+      setStockLimits(null);
+      showToast('Restock limits saved.', 'success');
+    } catch (error) {
+      showToast(error.message, 'error');
+    } finally {
+      setSavingLimits(false);
+    }
+  };
 
   const startEdit = (p) => {
     setEditingId(p.id);
@@ -30,7 +53,7 @@ export default function InventoryTab() {
       });
       showToast(`Updated ${p.PRODUCT_NAME}!`, 'success');
       setEditingId(null);
-      await refreshCatalog();
+      await Promise.all([refreshCatalog(), loadAllAdminData()]);
     } catch (e) {
       showToast(`Update error: ${e.message}`, 'error');
     }
@@ -65,6 +88,26 @@ export default function InventoryTab() {
           </button>
         </div>
       </div>
+
+      {limits && <section className="glass-panel" aria-labelledby="restock-policy-heading">
+        <div className="panel-header-bar"><h4 id="restock-policy-heading">Restock limits</h4></div>
+        <form onSubmit={saveLimits} style={{display: 'flex', flexWrap: 'wrap', gap: '0.85rem', alignItems: 'end', padding: '1rem'}}>
+          <label>
+            Minimum available units per SKU
+            <input className="form-input" type="number" min="0" max="10000" value={limits.minimum} required
+              disabled={savingLimits} onChange={event => setStockLimits({...limits, minimum: event.target.value})} />
+          </label>
+          <label>
+            Maximum stocked units per SKU
+            <input className="form-input" type="number" min="1" max="10000" value={limits.maximum} required
+              disabled={savingLimits} onChange={event => setStockLimits({...limits, maximum: event.target.value})} />
+          </label>
+          <button className="action-btn primary" disabled={savingLimits || !stockLimits}>Save restock limits</button>
+          <p style={{flexBasis: '100%', margin: 0}}>
+            The Inventory Manager prioritizes products below the minimum when the treasury has funds.
+          </p>
+        </form>
+      </section>}
 
       <div className="glass-panel">
         <div className="admin-table-wrap">

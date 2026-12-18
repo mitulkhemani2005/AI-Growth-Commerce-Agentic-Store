@@ -3,12 +3,16 @@ import { ShoppingBag, Power, Play, Clock } from 'lucide-react';
 import { useAdmin } from '../../context/AdminContext';
 import { useStore } from '../../context/StoreContext';
 import { api } from '../../api/client';
+import OrderPaymentRefs from '../shared/OrderPaymentRefs';
 
 export default function BuyersTab() {
-  const { buyers, agentsStatus, loadAllAdminData } = useAdmin();
+  const { buyers, buyerMode, agentsStatus, loadAllAdminData } = useAdmin();
   const { refreshCatalog, refreshOrders, showToast } = useStore();
 
-  const isSimActive = Boolean(agentsStatus?.agents?.buyer_agents?.enabled);
+  const shopperAgent = agentsStatus?.agents?.buyer_agents;
+  const isSimActive = Boolean(agentsStatus?.is_running_24_7 && shopperAgent?.enabled);
+  const gateway = buyerMode === 'razorpay_test';
+  const working = shopperAgent?.status === 'EXECUTING';
   const [triggeringId, setTriggeringId] = useState(null);
   const [fleetInterval, setFleetInterval] = useState(60);
   const [buyerIntervals, setBuyerIntervals] = useState({});
@@ -30,7 +34,7 @@ export default function BuyersTab() {
     setTriggeringId(buyerId);
     try {
       const res = await api.triggerAIBuyer(buyerId);
-      showToast(res.message || `Triggered shopper step for ${buyerId}!`, 'success');
+      showToast(res.message || 'Shopper cycle queued. Results appear on the shopper cards.', 'info');
       await Promise.all([loadAllAdminData(), refreshCatalog(), refreshOrders()]);
     } catch (e) {
       showToast(e.message, 'error');
@@ -61,16 +65,19 @@ export default function BuyersTab() {
     }
   };
 
+  if (buyerMode === 'unavailable') return <p className="glass-panel">AI shoppers are available in local demo and Razorpay test profiles.</p>;
+  if (!buyerMode) return <p role="status">Connecting to the shopper fleet…</p>;
+
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.75rem' }}>
       {/* Intro & Master Controls */}
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
         <div>
           <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-            🛍️ 5 AI Autonomous Shoppers Fleet
+            AI shoppers
           </h2>
           <p style={{ fontSize: '0.82rem', color: '#94a3b8' }}>
-            5 distinct AI consumer personas with <strong>unlimited budgets</strong> continuously browse the catalog, purchase via 1-click AP2 protocol, publish reviews, and stress-test 24h refund policies.
+            {gateway ? 'Shopper cycles sign AP2 approvals and complete Razorpay’s hosted test payment. The verified orders appear in Orders & delivery.' : 'Five shopper personas exercise purchases and returns in the demo store.'}
           </p>
         </div>
 
@@ -85,13 +92,13 @@ export default function BuyersTab() {
             onClick={handleToggleSimulation}
           >
             <Power size={15} />
-            <span>Simulation: {isSimActive ? 'ACTIVE' : 'PAUSED'}</span>
+            <span>{isSimActive ? 'Schedule active' : shopperAgent?.enabled ? 'Scheduler offline' : 'Schedule paused'}</span>
           </button>
 
           <button
             className="action-btn primary"
             onClick={() => handleTriggerBuyer('all')}
-            disabled={triggeringId === 'all'}
+            disabled={working || triggeringId !== null}
           >
             <ShoppingBag size={15} />
             <span>{triggeringId === 'all' ? 'Triggering Fleet...' : 'Trigger All 5 Shoppers Now'}</span>
@@ -187,7 +194,7 @@ export default function BuyersTab() {
                   padding: '0.15rem 0.5rem',
                   borderRadius: '9999px'
                 }}>
-                  AP2 Auto-Pay
+                  {gateway ? 'AP2 · Razorpay test' : 'Demo checkout'}
                 </span>
               </div>
 
@@ -210,7 +217,7 @@ export default function BuyersTab() {
                   <strong style={{ color: 'var(--text-primary)' }}>{(buyer.preferred_categories || []).join(', ')}</strong>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span style={{ color: '#94a3b8' }}>Total Spent:</span>
+                  <span style={{ color: '#94a3b8' }}> {gateway ? 'Captured test spend' : 'Demo spend'}</span>
                   <strong style={{ color: '#4a7042', fontFamily: 'monospace' }}>
                     ₹{Number(buyer.total_spent || 0).toFixed(2)}
                   </strong>
@@ -252,14 +259,24 @@ export default function BuyersTab() {
 
               <div style={{ fontSize: '0.74rem', color: '#4a7042', display: 'flex', alignItems: 'center', gap: '4px' }}>
                 <Clock size={12} />
-                <span>{buyer.status || 'Browsing catalog'}</span>
+                <span>{buyer.status || 'Browsing catalog'}{buyer.next_purchase_ts && isSimActive ? ' · Next cycle ' + new Date(buyer.next_purchase_ts * 1000).toLocaleTimeString() : ''}</span>
               </div>
 
+              {buyer.last_gateway_order && <div style={{fontSize:'0.74rem', color:'#526854'}}>
+                <strong>{buyer.last_gateway_order.order_id}</strong>
+                <div>Payment captured · ₹{Number(buyer.last_gateway_order.amount).toFixed(2)} · {buyer.last_gateway_order.status}</div>
+                <ul className="order-line-items">
+                  {(buyer.last_gateway_order.items || []).map(item => (
+                    <li key={item.id}>{item.quantity} × {item.PRODUCT_NAME || item.name || item.id}</li>
+                  ))}
+                </ul>
+                <OrderPaymentRefs order={buyer.last_gateway_order} />
+              </div>}
               <button
                 className="action-btn"
                 style={{ width: '100%', justifyContent: 'center', marginTop: 'auto' }}
                 onClick={() => handleTriggerBuyer(buyer.id)}
-                disabled={triggeringId === buyer.id}
+                disabled={working || triggeringId !== null}
               >
                 <Play size={13} />
                 <span>{triggeringId === buyer.id ? 'Executing Step...' : 'Trigger Shopper Step'}</span>

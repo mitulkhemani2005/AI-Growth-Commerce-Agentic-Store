@@ -1,7 +1,10 @@
-from backend.config import DATA_DIR, data_file
+from backend.config import data_file
+from backend.policy_engine import MIN_AGENT_SALARY_FLOOR, policy_engine
+from backend.transactions import serialized
 import asyncio
-import os
+import math
 import threading
+from uuid import uuid4
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
@@ -10,7 +13,7 @@ _lock = threading.RLock()
 
 
 DEFAULT_AGENT_SALARIES = {
-    "CEO Agent": {
+    "CEO": {
         "agent_key": "ceo",
         "role_title": "Chief Executive Officer — Fleet Commander & Store Strategist",
         "current_salary": 500.0,
@@ -30,7 +33,7 @@ DEFAULT_AGENT_SALARIES = {
             }
         ]
     },
-    "Price Manager Agent": {
+    "Price Manager": {
         "agent_key": "price_manager",
         "role_title": "Head of Dynamic Pricing & Margin Optimization",
         "current_salary": 50.0,
@@ -45,12 +48,12 @@ DEFAULT_AGENT_SALARIES = {
         "negotiation_history": [
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "speaker": "CEO Agent",
+                "speaker": "CEO",
                 "message": "Compensation established at ₹50.00 per 100 cycles base minimum floor for dynamic pricing & margin governance."
             }
         ]
     },
-    "Inventory Manager Agent": {
+    "Inventory Manager": {
         "agent_key": "inventory_manager",
         "role_title": "Warehouse Logistics & Stock Velocity Specialist",
         "current_salary": 50.0,
@@ -65,12 +68,12 @@ DEFAULT_AGENT_SALARIES = {
         "negotiation_history": [
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "speaker": "CEO Agent",
+                "speaker": "CEO",
                 "message": "Compensation established at ₹50.00 per 100 cycles base minimum floor for wholesale restocking & 0-stock audits."
             }
         ]
     },
-    "Order Management Agent": {
+    "Order Manager": {
         "agent_key": "order_manager",
         "role_title": "Order Lifecycle & SLA Governance Director",
         "current_salary": 50.0,
@@ -85,12 +88,12 @@ DEFAULT_AGENT_SALARIES = {
         "negotiation_history": [
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "speaker": "CEO Agent",
+                "speaker": "CEO",
                 "message": "Compensation established at ₹50.00 per 100 cycles base minimum floor for <1h order SLA audits."
             }
         ]
     },
-    "Finance Manager Agent": {
+    "Finance Manager": {
         "agent_key": "finance_manager",
         "role_title": "Chief Financial Officer & Sole Payment Authority",
         "current_salary": 50.0,
@@ -105,7 +108,7 @@ DEFAULT_AGENT_SALARIES = {
         "negotiation_history": [
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "speaker": "CEO Agent",
+                "speaker": "CEO",
                 "message": "Compensation established at ₹50.00 per 100 cycles base minimum floor for strict 24h refund oversight & P&L health. Finance Manager is the SOLE payment authority in the fleet."
             }
         ]
@@ -125,12 +128,12 @@ DEFAULT_AGENT_SALARIES = {
         "negotiation_history": [
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "speaker": "CEO Agent",
+                "speaker": "CEO",
                 "message": "Compensation established at ₹50.00 per 100 cycles base minimum floor for TRK tracking assignment & express dispatch."
             }
         ]
     },
-    "Review and Feedback Manager": {
+    "Review and Feedback": {
         "agent_key": "review_manager",
         "role_title": "Customer Sentiment & AI Feedback Lead",
         "current_salary": 50.0,
@@ -145,7 +148,7 @@ DEFAULT_AGENT_SALARIES = {
         "negotiation_history": [
             {
                 "timestamp": datetime.now(timezone.utc).isoformat(),
-                "speaker": "CEO Agent",
+                "speaker": "CEO",
                 "message": "Compensation established at ₹50.00 per 100 cycles base minimum floor for AI review sentiment intelligence."
             }
         ]
@@ -155,6 +158,7 @@ DEFAULT_AGENT_SALARIES = {
 
 
 from backend.async_store import AsyncJSONStore
+from backend.agent_directory import agent_name as canonical_agent_name
 
 class AgentSalaryManager:
     """
@@ -162,9 +166,9 @@ class AgentSalaryManager:
     and payroll disbursals for all specialist agents.
 
     SALARY RULES:
-    - CEO Agent salary is EXCLUSIVELY set by the Store Owner. The CEO cannot negotiate its own salary.
-    - All other agents negotiate salary with the CEO Agent.
-    - Finance Manager Agent processes all actual salary payments from the Treasury.
+    - CEO salary is EXCLUSIVELY set by the Store Owner. The CEO cannot negotiate its own salary.
+    - All other agents negotiate salary with the CEO.
+    - Finance Manager processes all actual salary payments from the Treasury.
     """
     def __init__(self, file_path: str = SALARIES_FILE):
         self.file_path = file_path
@@ -173,7 +177,7 @@ class AgentSalaryManager:
 
     def _ensure_file(self):
         data = self.store.get()
-        if not data or "CEO Agent" not in data:
+        if not data or "CEO" not in data:
             merged = dict(DEFAULT_AGENT_SALARIES)
             if data:
                 merged.update(data)
@@ -213,6 +217,7 @@ class AgentSalaryManager:
         return {
             "success": True,
             "currency": "INR",
+            "minimum_salary": MIN_AGENT_SALARY_FLOOR,
             "total_cycle_liability": round(total_cycle_liability, 2),
             "total_payroll_per_cycle": round(total_cycle_liability, 2),
             "agents_count": len(salaries),
@@ -236,6 +241,7 @@ class AgentSalaryManager:
         return {
             "success": True,
             "currency": "INR",
+            "minimum_salary": MIN_AGENT_SALARY_FLOOR,
             "total_cycle_liability": round(total_cycle_liability, 2),
             "total_payroll_per_cycle": round(total_cycle_liability, 2),
             "agents_count": len(salaries),
@@ -247,248 +253,125 @@ class AgentSalaryManager:
     def get_agent_salary(self, agent_name: str) -> Optional[Dict[str, Any]]:
         salaries = self._read_salaries()
         for k, v in salaries.items():
-            if k.lower() == agent_name.lower() or v.get("agent_key", "").lower() == agent_name.lower():
+            if k.lower() == canonical_agent_name(agent_name).lower() or v.get("agent_key", "").lower() == canonical_agent_name(agent_name).lower():
                 return v
         return None
 
     async def get_agent_salary_async(self, agent_name: str) -> Optional[Dict[str, Any]]:
         salaries = await self._read_salaries_async()
         for k, v in salaries.items():
-            if k.lower() == agent_name.lower() or v.get("agent_key", "").lower() == agent_name.lower():
+            if k.lower() == canonical_agent_name(agent_name).lower() or v.get("agent_key", "").lower() == canonical_agent_name(agent_name).lower():
                 return v
         return None
 
-    def update_agent_salary(self, agent_name: str, new_salary: float, status: str = "Agreed", actor: str = "CEO Agent") -> Dict[str, Any]:
+    @staticmethod
+    def _salary_key(salaries, name):
+        normalized = canonical_agent_name(name).strip().casefold()
+        return next((key for key, entry in salaries.items()
+                     if normalized in {key.casefold(), entry.get("agent_key", "").casefold()}), None)
+
+    @staticmethod
+    def _add_history(agent, entry):
+        history = agent.setdefault("negotiation_history", [])
+        history.insert(0, {"timestamp": datetime.now(timezone.utc).isoformat(), **entry})
+        del history[25:]
+
+    @staticmethod
+    def _set_rate(agent, amount, status):
+        agent.update(current_salary=amount, salary_per_100_cycles=amount, negotiation_status=status)
+
+    @serialized
+    def update_agent_salary(
+        self, agent_name: str, new_salary: float, status: str = "Agreed", actor: str = "CEO", *,
+        offer_id: str | None = None,
+    ) -> Dict[str, Any]:
         with _lock:
             salaries = self._read_salaries()
-            matched_key = None
-            for k in salaries:
-                if k.lower() == agent_name.lower() or salaries[k].get("agent_key", "").lower() == agent_name.lower():
-                    matched_key = k
-                    break
-
-            if not matched_key:
+            key = self._salary_key(salaries, agent_name)
+            if not key:
                 return {"success": False, "error": f"Agent '{agent_name}' not found."}
-
-            # CRITICAL: CEO salary can only be changed by the Store Owner
-            if matched_key == "CEO Agent" and actor.lower() not in ["store owner", "owner", "admin"]:
-                return {
-                    "success": False,
-                    "error": "🚫 RESTRICTED: CEO Agent salary can ONLY be set by the Store Owner. You do not have permission to change the CEO's compensation.",
-                    "redirect": "Please ask the Store Owner to update the CEO salary via the Owner Admin Panel."
-                }
-
-            salaries[matched_key]["current_salary"] = round(float(new_salary), 2)
-            salaries[matched_key]["negotiation_status"] = status
-            self._write_salaries(salaries)
-
-            return {
-                "success": True,
-                "agent_name": matched_key,
-                "new_salary": round(float(new_salary), 2),
-                "status": status,
-                "message": f"Updated salary for {matched_key} to ₹{new_salary:,.2f}/cycle."
-            }
-
-    def owner_set_ceo_salary(self, new_salary: float) -> Dict[str, Any]:
-        """Store Owner exclusively sets the CEO salary. Only callable by Owner-level authority."""
-        with _lock:
-            salaries = self._read_salaries()
-            if "CEO Agent" not in salaries:
-                salaries["CEO Agent"] = DEFAULT_AGENT_SALARIES["CEO Agent"]
-
-            old_salary = float(salaries["CEO Agent"].get("current_salary", 500.0))
-            salaries["CEO Agent"]["current_salary"] = round(float(new_salary), 2)
-            salaries["CEO Agent"]["salary_per_100_cycles"] = round(float(new_salary), 2)
-            salaries["CEO Agent"]["negotiation_status"] = f"Owner-Set: ₹{new_salary:,.2f}/100 Cycles"
-            salaries["CEO Agent"]["negotiation_history"].insert(0, {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "speaker": "Store Owner",
-                "message": f"CEO salary updated from ₹{old_salary:,.2f} to ₹{new_salary:,.2f} per 100 cycles by Store Owner.",
+            agent = salaries[key]
+            if (key == "CEO" or agent.get("owner_decided")) and actor != "Store Owner":
+                return {"success": False, "error": "Only the Store Owner can set this agent's salary."}
+            if not math.isfinite(new_salary):
+                return {"success": False, "error": "Enter a finite salary amount."}
+            amount = round(new_salary, 2)
+            policy = policy_engine.validate_salary_modification(key, amount, actor=actor)
+            if not policy.allowed:
+                return {"success": False, "error": policy.reason}
+            if offer_id:
+                latest = next(iter(agent.get("negotiation_history", [])), {})
+                if latest.get("offer_id") != offer_id or latest.get("final_salary") != amount or not latest.get("awaiting_owner"):
+                    return {"success": False, "conflict": True, "error": "This offer has changed. Send a new proposal before confirming."}
+            old_salary = agent["current_salary"]
+            status = "Owner-Set" if key == "CEO" else status
+            self._set_rate(agent, amount, status)
+            self._add_history(agent, {
+                "speaker": actor,
+                "message": f"Set {key}'s salary to ₹{amount:,.2f} per 100 cycles.",
                 "old_salary": old_salary,
-                "new_salary": round(float(new_salary), 2)
+                "new_salary": amount,
             })
-            salaries["CEO Agent"]["negotiation_history"] = salaries["CEO Agent"]["negotiation_history"][:25]
             self._write_salaries(salaries)
-
-        return {
-            "success": True,
-            "agent_name": "CEO Agent",
-            "old_salary": old_salary,
-            "new_salary": round(float(new_salary), 2),
-            "message": f"✅ CEO salary updated from ₹{old_salary:,.2f} to ₹{new_salary:,.2f}/100 cycles by Store Owner authority."
-        }
+            return {"success": True, "agent_name": key, "old_salary": old_salary, "new_salary": amount, "status": status}
 
     async def negotiate_salary(
-        self,
-        agent_name: str,
-        proposed_salary: float,
-        rationale: str = "",
-        speaker: str = "CEO Agent"
+        self, agent_name: str, proposed_salary: float, rationale: str = "", speaker: str = "CEO",
     ) -> Dict[str, Any]:
-        """
-        Interactive multi-agent salary negotiation engine.
-        The specialist agent evaluates the offer against their market value & performance,
-        formulates a reasoned response, and either agrees, counters, or asks for compromise.
+        return await asyncio.to_thread(self._negotiate_salary, agent_name, proposed_salary, rationale, speaker)
 
-        RULES:
-        - CEO Agent salary is EXCLUSIVELY set by the Store Owner. CEO cannot negotiate own salary.
-        - All other agents negotiate with the CEO Agent.
-        """
-        # Block CEO from negotiating own salary
-        agent_name_clean = agent_name.strip()
-        if agent_name_clean.lower() in ["ceo agent", "ceo", "ceo_agent"]:
-            return {
-                "success": False,
-                "error": "🚫 RESTRICTED: CEO Agent salary is exclusively set by the Store Owner — not the CEO itself.",
-                "message": "As CEO, you must request a salary revision from the Store Owner. Use the `request_salary_revision_from_owner` tool to submit your request.",
-                "redirect_to": "Store Owner",
-                "agent_name": "CEO Agent"
-            }
+    @serialized
+    def _negotiate_salary(self, agent_name, proposed_salary, rationale, speaker):
+        from backend.admin_agents import message_bus, conversation_history
 
         with _lock:
             salaries = self._read_salaries()
-            matched_key = None
-            for k in salaries:
-                if k.lower() == agent_name_clean.lower() or salaries[k].get("agent_key", "").lower() == agent_name_clean.lower():
-                    matched_key = k
-                    break
-
-            if not matched_key:
+            key = self._salary_key(salaries, agent_name)
+            if not key:
                 return {"success": False, "error": f"Agent '{agent_name}' not found for negotiation."}
+            agent = salaries[key]
+            if key == "CEO":
+                return {"success": False, "error": "The Store Owner sets the CEO rate directly in the Treasury panel."}
+            if agent.get("owner_decided") and speaker != "Store Owner":
+                return {"success": False, "error": "Only the Store Owner can negotiate this agent's salary."}
+            if not math.isfinite(proposed_salary):
+                return {"success": False, "error": "Enter a finite salary amount."}
+            proposal = round(proposed_salary, 2)
+            policy = policy_engine.validate_salary_modification(key, proposal, actor=speaker)
+            if not policy.allowed:
+                return {"success": False, "error": policy.reason}
 
-            agent_info = salaries[matched_key]
-
-            # Block owner-decided salaries from non-owner speakers
-            if agent_info.get("owner_decided") and speaker.lower() not in ["store owner", "owner", "admin"]:
-                return {
-                    "success": False,
-                    "error": f"🚫 RESTRICTED: {matched_key}'s salary can only be changed by the Store Owner.",
-                    "redirect_to": "Store Owner"
-                }
-
-            current_salary = float(agent_info.get("current_salary", 7000.0))
-            base_market = float(agent_info.get("base_market_salary", 7000.0))
-            perf_score = float(agent_info.get("performance_score", 9.2))
-            role = agent_info.get("role_title", "Specialist Agent")
-            prop_salary_clean = round(float(proposed_salary), 2)
-
-        # Call Ollama for nuanced, personality-driven negotiation reply
-        from backend.admin_agents import _call_ollama_sync, clean_think_tags, message_bus, conversation_history
-
-        negotiation_prompt = (
-            f"You are the {matched_key} ({role}) of the Nova.\n"
-            f"Your current salary is ₹{current_salary:,.2f}/cycle (Market baseline: ₹{base_market:,.2f}).\n"
-            f"Your performance rating is {perf_score}/10.\n\n"
-            f"The {speaker} is negotiating your salary with the following proposal:\n"
-            f"- Proposed Salary: ₹{prop_salary_clean:,.2f}/cycle\n"
-            f"- Rationale provided: \"{rationale}\"\n\n"
-            f"PERSONALITY: You are eager to grow your salary and performance. You fear job loss. You are motivated to help the store succeed.\n\n"
-            f"DECISION CRITERIA:\n"
-            f"1. If the proposal is a raise (>= ₹{current_salary:,.2f}) or close to market rate (>= ₹{base_market * 0.9:,.2f}): Accept enthusiastically, state your commitment to maximize revenue and store growth.\n"
-            f"2. If the proposal is a severe pay cut (< ₹{base_market * 0.85:,.2f}): Respectfully negotiate. Highlight your critical domain responsibilities and propose a reasonable compromise figure.\n\n"
-            f"Respond directly to {speaker} in 2-3 concise, professional sentences. State whether you ACCEPT, COUNTER-OFFER (with exact ₹ figure), or AGREE to terms."
-        )
-
-        response_text = ""
-        agreed = False
-        final_salary = prop_salary_clean
-
-        try:
-            resp = await asyncio.to_thread(
-                _call_ollama_sync,
-                "ollama", os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b"),
-                [{"role": "system", "content": f"You are {matched_key}, negotiating your salary with {speaker}."},
-                 {"role": "user", "content": negotiation_prompt}],
-                temperature=0.2, max_tokens=400, fallback_models=["llama3:8b", "gemma4:e2b-it-qat"]
-            )
-            response_text = clean_think_tags(resp.choices[0].message.content or "")
-        except Exception as e:
-            print(f"[Salary Negotiation Fallback] {e}", flush=True)
-
-        if not response_text:
-            if prop_salary_clean >= current_salary:
-                response_text = f"Thank you, {speaker}! I accept the salary adjustment to ₹{prop_salary_clean:,.2f}/cycle. I will continue ensuring peak operational excellence for our store."
-                agreed = True
-            elif prop_salary_clean >= base_market * 0.9:
-                response_text = f"I appreciate the constructive discussion, {speaker}. I agree to the revised figure of ₹{prop_salary_clean:,.2f}/cycle to support our store's cash flow targets."
-                agreed = True
-            else:
-                counter = round((current_salary + prop_salary_clean) / 2, 2)
-                response_text = f"Given my performance score of {perf_score}/10 and constant 24/7 autonomous monitoring, a drop to ₹{prop_salary_clean:,.2f} is steep. Could we compromise at ₹{counter:,.2f}/cycle?"
-                agreed = False
-                final_salary = counter
-        else:
-            resp_lower = response_text.lower()
-            if "accept" in resp_lower or "agree" in resp_lower or "thank you" in resp_lower or "deal" in resp_lower:
-                agreed = True
-                final_salary = prop_salary_clean
-            else:
-                import re
-                nums = re.findall(r'₹?\s*([\d,]+(?:\.\d+)?)', response_text)
-                if nums:
-                    try:
-                        extracted = float(nums[-1].replace(',', ''))
-                        if 1000 <= extracted <= 50000:
-                            final_salary = extracted
-                    except Exception:
-                        final_salary = prop_salary_clean
-
-        status = "Agreed" if agreed else "Under Negotiation"
-        final_salary = max(50.0, round(float(final_salary), 2))
-
-        # Update persistent salary state
-        with _lock:
-            salaries = self._read_salaries()
+            current = float(agent["current_salary"])
+            market = float(agent.get("base_market_salary", current))
+            threshold = round(max(current, market) * 0.9, 2)
+            agreed = proposal >= current or proposal >= threshold
+            amount = proposal if agreed else max(MIN_AGENT_SALARY_FLOOR, threshold, round((current + proposal) / 2, 2))
             if agreed:
-                salaries[matched_key]["current_salary"] = final_salary
-                salaries[matched_key]["salary_per_100_cycles"] = final_salary
-            salaries[matched_key]["negotiation_status"] = status
-            history_entry = {
-                "timestamp": datetime.now(timezone.utc).isoformat(),
-                "speaker": speaker,
-                "proposal": prop_salary_clean,
-                "rationale": rationale,
-                "agent_reply": response_text,
-                "agreed": agreed,
-                "final_salary": final_salary
-            }
-            salaries[matched_key]["negotiation_history"].insert(0, history_entry)
-            salaries[matched_key]["negotiation_history"] = salaries[matched_key]["negotiation_history"][:25]
+                response = f"I accept ₹{amount:,.2f} per 100 cycles."
+            else:
+                response = f"My current rate is ₹{current:,.2f} per 100 cycles. I can agree to ₹{amount:,.2f} per 100 cycles."
+            awaiting_owner = speaker == "Store Owner"
+            status = ("Awaiting Owner Approval" if awaiting_owner else "Agreed") if agreed else "Counteroffer"
+            offer_id = uuid4().hex
+            if agreed and not awaiting_owner:
+                self._set_rate(agent, amount, status)
+            else:
+                agent["negotiation_status"] = status
+            self._add_history(agent, {
+                "speaker": speaker, "proposal": proposal, "rationale": rationale,
+                "agent_reply": response, "agreed": agreed, "final_salary": amount,
+                "offer_id": offer_id, "awaiting_owner": awaiting_owner,
+            })
             self._write_salaries(salaries)
 
-        # Publish to Message Bus
-        message_bus.publish(
-            from_agent=matched_key,
-            to_agent=speaker,
-            subject="SALARY_NEGOTIATION_RESPONSE",
-            payload={
-                "agent_name": matched_key,
-                "proposed_salary": prop_salary_clean,
-                "agreed": agreed,
-                "final_salary": final_salary,
-                "status": status,
-                "response": response_text
-            }
-        )
+        result = {"agent_name": key, "proposed_salary": proposal, "agreed": agreed, "final_salary": amount,
+                  "status": status, "agent_response": response, "offer_id": offer_id}
+        message_bus.publish(from_agent=key, to_agent=speaker, subject="SALARY_NEGOTIATION_RESPONSE", payload=result)
+        conversation_history.add(key, "assistant", response, {"agreed": agreed, "salary": amount})
+        return {"success": True, **result}
 
-        conversation_history.add(
-            matched_key, "assistant",
-            f"💼 Salary negotiation with {speaker}: {response_text}",
-            {"agreed": agreed, "salary": final_salary}
-        )
-
-        return {
-            "success": True,
-            "agent_name": matched_key,
-            "proposed_salary": prop_salary_clean,
-            "agreed": agreed,
-            "final_salary": final_salary,
-            "status": status,
-            "agent_response": response_text
-        }
-
-    def pay_salaries(self, agent_name: Optional[str] = None, actor: str = "CEO Agent") -> Dict[str, Any]:
+    @serialized
+    def pay_salaries(self, agent_name: Optional[str] = None, actor: str = "CEO") -> Dict[str, Any]:
         """
         Disburses agent salary payments directly from the CEO Treasury Bank Balance.
         Compensation rate is minimum ₹50.0 per 100 cycles decided by CEO.
@@ -498,9 +381,9 @@ class AgentSalaryManager:
         with _lock:
             salaries = self._read_salaries()
             targets = []
-            if agent_name and agent_name.lower() != "all":
+            if agent_name and canonical_agent_name(agent_name).lower() != "all":
                 for k, v in salaries.items():
-                    if k.lower() == agent_name.lower() or v.get("agent_key", "").lower() == agent_name.lower():
+                    if k.lower() == canonical_agent_name(agent_name).lower() or v.get("agent_key", "").lower() == canonical_agent_name(agent_name).lower():
                         targets.append((k, v))
                         break
                 if not targets:
@@ -508,7 +391,7 @@ class AgentSalaryManager:
             else:
                 targets = list(salaries.items())
 
-            total_payout = sum(max(50.0, float(v.get("current_salary", 50.0))) for _, v in targets)
+            total_payout = sum(max(MIN_AGENT_SALARY_FLOOR, float(v.get("current_salary", MIN_AGENT_SALARY_FLOOR))) for _, v in targets)
             summary = treasury_manager.get_summary()
             current_bank = float(summary.get("bank_balance", 0.0))
 
@@ -522,7 +405,7 @@ class AgentSalaryManager:
             now_iso = datetime.now(timezone.utc).isoformat()
 
             for name, info in targets:
-                sal = max(50.0, float(info.get("current_salary", 50.0)))
+                sal = max(MIN_AGENT_SALARY_FLOOR, float(info.get("current_salary", MIN_AGENT_SALARY_FLOOR)))
                 tx_res = treasury_manager.deduct_salary(
                     agent_name=name,
                     amount=sal,

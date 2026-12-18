@@ -1,9 +1,10 @@
-import React, { useState, useEffect } from 'react';
-import { X, Trash2, ShieldCheck, ShieldAlert, CreditCard, Lock, Zap } from 'lucide-react';
-import confetti from 'canvas-confetti';
+import React, { useState, useEffect, useRef } from 'react';
+import { X, Trash2, CreditCard } from 'lucide-react';
+import Modal from '../shared/Modal';
 import { useStore } from '../../context/StoreContext';
 import { api } from '../../api/client';
 import { loadPaymentSdk } from '../../api/paymentSdk';
+import { approveMandates } from '../../api/ap2';
 
 export default function CartDrawer() {
   const {
@@ -14,8 +15,6 @@ export default function CartDrawer() {
     setIsCartOpen,
     addToCart,
     removeFromCart,
-    ap2Status,
-    refreshAP2Status,
     refreshCart,
     refreshOrders,
     refreshCatalog,
@@ -26,180 +25,193 @@ export default function CartDrawer() {
   const [simModalData, setSimModalData] = useState(null);
   const [crossSells, setCrossSells] = useState([]);
 
+  const [address, setAddress] = useState(currentUser.address || '');
+  const ap2Key = 'novaAP2:' + currentUser.id;
+  const [review,setReview] = useState(false);
+  const refKey = 'novaCheckout:' + currentUser.id + ':' + (serviceStatus?.razorpay_test ? 'test' : serviceStatus?.payment_mode);
+  const [pending, setPending] = useState(() => sessionStorage.getItem(refKey));
+  const [quote, setQuote] = useState(null);
+  const [recoveredKey, setRecoveredKey] = useState(null);
+  const recovering = serviceStatus?.payment_mode === 'razorpay' && recoveredKey !== refKey;
   useEffect(() => {
-    if (isCartOpen) {
-      api.getCartCrossSells(currentUser.id)
-        .then(res => {
-          if (res && res.recommendations) setCrossSells(res.recommendations);
-        })
-        .catch(() => {});
+    setReview(false);
+    setQuote(null);
+    setRecoveredKey(null);
+    if (!isCartOpen || !serviceStatus?.payment_mode) return;
+    const stored = sessionStorage.getItem(refKey);
+    setPending(stored);
+    let active = true;
+    async function recover() {
+      if (serviceStatus.payment_mode === 'razorpay') {
+        const saved = await api.pendingCheckout(currentUser.id);
+        if (!active) return;
+        if (saved.ref) {
+          sessionStorage.setItem(refKey, saved.ref);
+          setPending(saved.ref);
+          setQuote(saved);
+          return;
+        }
+      }
+      if (!stored) return;
+      try {
+        await api.checkoutStatus(stored, currentUser.id);
+      } catch (error) {
+        if (error.status !== 404) throw error;
+        if (active && sessionStorage.getItem(refKey) === stored) {
+          sessionStorage.removeItem(refKey);
+          setPending(null);
+        }
+      }
     }
+    recover().catch(error => {
+      if (active) showToast(error.message, 'error');
+    }).finally(() => { if (active) setRecoveredKey(refKey); });
+    return () => { active = false; };
+  }, [isCartOpen, refKey, serviceStatus?.payment_mode, currentUser.id, showToast]);
+
+  useEffect(() => {
+    if (!isCartOpen || !serviceStatus?.payment_mode || recovering || !sessionStorage.getItem(ap2Key)) return;
+    sessionStorage.removeItem(ap2Key);
+    if (!sessionStorage.getItem(refKey) && cart?.item_count && cart.total_paise <= 2500000 && address.trim().length >= 8) {
+      setReview(true);
+    }
+  }, [isCartOpen, serviceStatus?.payment_mode, recovering, refKey, ap2Key, cart?.item_count, cart?.total_paise, address]);
+  const bag = useRef(null);
+  const busy = useRef(false);
+  const attempt = useRef(null);
+
+  useEffect(() => {
+    if (!isCartOpen) return;
+    let active = true;
+    api.getCartCrossSells(currentUser.id).then(result => {
+      if (active) setCrossSells(result?.recommendations || []);
+    }).catch(() => { if (active) setCrossSells([]); });
+    return () => { active = false; };
   }, [isCartOpen, cart?.items?.length, currentUser.id]);
+
+  useEffect(() => {
+    if (!isCartOpen) return;
+    const previous = document.activeElement;
+    const overflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+    bag.current?.focus();
+    return () => { document.body.style.overflow = overflow; previous?.focus(); };
+  }, [isCartOpen]);
 
   if (!isCartOpen) return null;
 
   const items = cart?.items || [];
   const subtotal = Number(cart?.subtotal || 0);
   const total = Number(cart?.estimated_total || subtotal);
-
-  const handleAP2DirectPay = async () => {
-    if (items.length === 0) {
-      showToast('Your bag is empty.', 'error');
-      return;
-    }
-
-    setIsCheckingOut(true);
-    try {
-      const res = await api.conversationalCheckout({
-        user_id: currentUser.id,
-        payment_method: 'AP2',
-        shipping_address: currentUser.address
-      });
-
-      if (res.success) {
-        try {
-          confetti({
-            particleCount: 80,
-            spread: 60,
-            origin: { y: 0.6 }
-          });
-        } catch (e) {}
-
-        setIsCartOpen(false);
-        await Promise.all([
-          refreshCart(),
-          refreshOrders(),
-          refreshCatalog(),
-          refreshAP2Status()
-        ]);
-
-        showToast(`🎉 Order Placed via AP2 Protocol! (ID: ${res.order_id})`, 'success');
-      } else {
-        showToast(res.error || 'AP2 Direct Checkout Failed', 'error');
-      }
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      setIsCheckingOut(false);
-    }
+  const demo = serviceStatus?.payment_mode === 'demo';
+  const lock = (value) => { busy.current = value; setIsCheckingOut(value); };
+  const closeBag = () => { if (!busy.current && !simModalData && !review) setIsCartOpen(false); };
+  const remember = (ref) => {
+    if (ref) sessionStorage.setItem(refKey, ref);
+    else { sessionStorage.removeItem(refKey); setQuote(null); }
+    setPending(ref);
   };
-
-
-  const handleRazorpayPay = async (isAuthorizeMode = false) => {
-    if (items.length === 0) {
-      showToast('Your bag is empty.', 'error');
-      return;
-    }
-
-    setIsCheckingOut(true);
-    try {
-      const orderData = await api.createRazorpayOrder(currentUser.id, 'INR');
-      if (!orderData.success) {
-        throw new Error(orderData.error || 'Payment initialization failed.');
-      }
-
-      if (!orderData.is_sandbox) await loadPaymentSdk();
-      if (orderData.is_sandbox) {
-        setSimModalData({ orderData, isAuthorizeMode });
-      } else if (window.Razorpay) {
-        const options = {
-          key: orderData.key_id,
-          amount: orderData.amount,
-          currency: orderData.currency || 'INR',
-          name: 'Nova',
-          description: isAuthorizeMode
-            ? '🔐 AP2 Auto-Pay Spending Mandate Authorization'
-            : 'Order Checkout • 0% Tax Standard Settlement',
-          image: '/static/images/phone_flagship.svg',
-          order_id: orderData.razorpay_order_id,
-          handler: async function (response) {
-            await finalizePayment({
-              razorpay_order_id: response.razorpay_order_id || orderData.razorpay_order_id,
-              razorpay_payment_id: response.razorpay_payment_id,
-              razorpay_signature: response.razorpay_signature,
-              shipping_address: currentUser.address
-            }, isAuthorizeMode);
-          },
-          prefill: {
-            name: currentUser.name,
-            email: currentUser.email,
-            contact: '9876543210'
-          },
-          theme: {
-            color: '#111111'
-          },
-          modal: {
-            ondismiss: () => setIsCheckingOut(false)
-          }
-        };
-
-        const rzp = new window.Razorpay(options);
-        rzp.on('payment.failed', (res) => {
-          setIsCheckingOut(false);
-          showToast(`Payment failed: ${res.error?.description || 'Declined'}`, 'error');
-        });
-        rzp.open();
-      } else {
-        throw new Error('Razorpay checkout could not load. Please check your connection and retry.');
-      }
-    } catch (err) {
-      showToast(err.message, 'error');
-    } finally {
-      setIsCheckingOut(false);
-    }
+  const confirmed = async (id) => {
+    remember(null);
+    setSimModalData(null);
+    setIsCartOpen(false);
+    showToast('Order confirmed · ' + id, 'success');
+    await Promise.all([refreshCart(), refreshOrders(), refreshCatalog()]);
   };
-
-  const finalizePayment = async (payload, isAuthorizeMode = false) => {
-    if (isCheckingOut) return;
-    setIsCheckingOut(true);
+  const checkStatus = async (release = false, resume = false) => {
+    if (busy.current || !pending) return;
+    lock(true);
     try {
-      const verifyRes = await api.verifyRazorpayPayment({
-        user_id: currentUser.id,
-        ...payload
-      });
-
-      if (verifyRes.success) {
-        try {
-          confetti({
-            particleCount: 80,
-            spread: 60,
-            origin: { y: 0.6 }
-          });
-        } catch (e) {}
-
-        setIsCartOpen(false);
+      if (release && demo) await api.releaseCheckout(pending, currentUser.id);
+      const result = demo ? await api.checkoutStatus(pending, currentUser.id) : await api.reconcilePayment(pending, currentUser.id);
+      if (resume && result.checkout) {
+        await loadPaymentSdk();
+        openGateway(result.checkout);
+        return;
+      }
+      if (result.state === 'confirmed') await confirmed(result.order_id);
+      else if (result.state === 'expired') {
+        remember(null);
         setSimModalData(null);
-        await Promise.all([
-          refreshCart(),
-          refreshOrders(),
-          refreshCatalog(),
-          refreshAP2Status()
-        ]);
-
-        showToast(
-          isAuthorizeMode
-            ? '🔐 AP2 Mandate verified! Agent Nova can now place future orders automatically.'
-            : `🎉 Order Confirmed! Payment ID: ${verifyRes.razorpay_payment_id}`,
-          'success'
-        );
+        showToast(demo ? 'Demo hold released.' : 'Hold expired. Check your payment history before retrying.');
+      } else if (result.state === 'authorized') showToast('Payment authorized. Waiting for capture. Do not pay again.');
+      else showToast('Awaiting confirmation. Check again before paying.');
+    } catch (error) { showToast(error.message, 'error'); }
+    finally { lock(false); }
+  };
+  const finalizePayment = async (payload) => {
+    if (busy.current) return;
+    lock(true);
+    try {
+      const result = await api.verifyRazorpayPayment({user_id: currentUser.id, ...payload});
+      if (!result.success) throw new Error('Payment could not be confirmed.');
+      await confirmed(result.order.order_id);
+    } catch (error) {
+      setSimModalData(null);
+      showToast(error.message + ' Check payment status before retrying.', 'error');
+    } finally { lock(false); }
+  };
+  const beginCheckout = async (ap2 = false) => {
+    if (!items.length || busy.current || pending) return;
+    lock(true);
+    try {
+      if (!demo) await loadPaymentSdk();
+      const fingerprint = JSON.stringify([items, address, ap2]);
+      if (attempt.current?.fingerprint !== fingerprint) attempt.current = {fingerprint, key:crypto.randomUUID()};
+      const approval = ap2 ? {
+        ap2:true, reviewed_total_paise:cart.total_paise,
+        reviewed_items: items.map(item => ({id:item.id,quantity:item.quantity,unit_paise:Math.round(item.PRICE*100)}))
+      } : {};
+      if (ap2 && !demo) {
+        approval.mandates = await approveMandates(currentUser.id, address.trim(), items, cart.total_paise);
       }
-    } catch (err) {
-      showToast(`Verification error: ${err.message}`, 'error');
-    } finally {
-      setIsCheckingOut(false);
-    }
+      const order = await api.createRazorpayOrder(currentUser.id, 'INR', attempt.current.key, address.trim(), approval);
+      if (!order.success) throw new Error('Unable to start checkout.');
+      attempt.current = null;
+      setReview(false);
+      remember(order.razorpay_order_id);
+      if (!order.is_sandbox) setQuote({ref:order.razorpay_order_id, amount:order.amount, ap2, address,
+        items:items.map(item => ({name:item.PRODUCT_NAME, quantity:item.quantity}))});
+      if (order.is_sandbox) { setSimModalData(order); return; }
+      openGateway(order);
+    } catch (error) { showToast(error.message, 'error'); }
+    finally { lock(false); }
+  };
+  const openGateway = (order) => {
+      const gateway = new window.Razorpay({
+        key: order.key_id, amount: order.amount, currency: order.currency, name:'Nova',
+        description:order.ap2 ? 'AP2 · One approved checkout' : 'Order checkout', order_id:order.razorpay_order_id,
+        prefill:serviceStatus?.razorpay_test ? {name:'Nova Test', email:'buyer@example.com', contact:'+919000090000'} : {name:currentUser.name, email:currentUser.email},
+        modal:{ondismiss: () => showToast('Checkout closed. Check status or resume from your bag.')},
+        handler: response => finalizePayment({
+          razorpay_order_id: order.razorpay_order_id,
+          razorpay_payment_id: response.razorpay_payment_id,
+          razorpay_signature: response.razorpay_signature
+        })
+      });
+      gateway.on('payment.failed', () => showToast('Payment failed. Check status before retrying.', 'error'));
+      gateway.open();
+  };
+  const handleKeys = (event) => {
+    if (simModalData || review) return;
+    if (event.key === 'Escape') closeBag();
+    if (event.key !== 'Tab') return;
+    const buttons = bag.current.querySelectorAll('button:not(:disabled), input:not(:disabled), a[href]');
+    const first = buttons[0], last = buttons[buttons.length - 1];
+    if (event.shiftKey && [first, bag.current].includes(event.target)) { event.preventDefault(); last?.focus(); }
+    if (!event.shiftKey && event.target === last) { event.preventDefault(); first?.focus(); }
   };
 
   return (
     <>
-      <div className="nike-bag-backdrop" onClick={() => setIsCartOpen(false)}>
-        <div className="nike-bag-panel" onClick={(e) => e.stopPropagation()}>
+      <div className="nike-bag-backdrop" onClick={closeBag}>
+        <div ref={bag} className="nike-bag-panel" role="dialog" aria-label="Shopping bag" aria-modal="true" tabIndex={-1} onKeyDown={handleKeys} aria-hidden={!!simModalData || review} onClick={(e) => e.stopPropagation()}>
           {/* Header */}
           <div className="bag-header-row">
             <h3 className="bag-header-title">BAG ({cart?.item_count || 0})</h3>
             <button
               className="nike-icon-btn"
-              onClick={() => setIsCartOpen(false)}
+              onClick={closeBag}
               title="Close Bag"
             >
               <X size={20} />
@@ -321,32 +333,10 @@ export default function CartDrawer() {
 
           {/* Footer & Checkout */}
           <div className="bag-footer-checkout">
-            {/* AP2 Status Mini Box */}
-            <div style={{
-              background: ap2Status?.authorized ? 'rgba(16, 185, 129, 0.12)' : 'rgba(245, 158, 11, 0.12)',
-              border: `1px solid ${ap2Status?.authorized ? 'rgba(16, 185, 129, 0.3)' : 'rgba(245, 158, 11, 0.3)'}`,
-              borderRadius: '8px',
-              padding: '0.75rem 1rem',
-              display: 'flex',
-              alignItems: 'center',
-              gap: '0.75rem',
-              fontSize: '0.8rem'
-            }}>
-              {ap2Status?.authorized ? (
-                <ShieldCheck size={18} style={{ color: 'var(--neon-emerald)', flexShrink: 0 }} />
-              ) : (
-                <ShieldAlert size={18} style={{ color: 'var(--solar-amber)', flexShrink: 0 }} />
-              )}
-              <div>
-                <strong style={{ color: 'var(--text-bright)' }}>
-                  {ap2Status?.authorized ? 'AP2 Auto-Pay Protocol Active' : 'AP2 Auto-Pay Available'}
-                </strong>
-                <div style={{ color: 'var(--text-muted)', fontSize: '0.72rem' }}>
-                  {ap2Status?.authorized ? 'Agent Nova can checkout without modal popups' : 'Authorize once to enable autonomous AI payments'}
-                </div>
-              </div>
-            </div>
-
+            {items.length > 0 && <label className="checkout-address">Delivery address
+              <input autoComplete="street-address" maxLength={500} value={address} disabled={!!pending || isCheckingOut}
+                placeholder="Street, city and postal code" onChange={e => setAddress(e.target.value)} />
+            </label>}
             <div className="bag-summary-line">
               <span>Subtotal</span>
               <span style={{ fontFamily: 'monospace', fontWeight: 700 }}>₹{subtotal.toFixed(2)}</span>
@@ -366,82 +356,53 @@ export default function CartDrawer() {
             </div>
 
             <div style={{ display: 'flex', flexDirection: 'column', gap: '0.65rem', marginTop: '0.5rem' }}>
-              {ap2Status?.authorized && items.length > 0 && (
-                <button
-                  className="nike-pill-btn accent-volt"
-                  style={{ width: '100%', color: '#111', fontWeight: 800, justifyContent: 'center' }}
-                  onClick={handleAP2DirectPay}
-                  disabled={isCheckingOut}
-                >
-                  <Zap size={16} />
-                  <span>{isCheckingOut ? 'Settling AP2 Mandate...' : '1-Click AP2 Instant Checkout'}</span>
-                </button>
-              )}
-
-              {serviceStatus?.payment_mode === 'demo' && !ap2Status?.authorized && items.length > 0 && (
-                <button
-                  className="nike-pill-btn secondary-white"
-                  style={{ width: '100%', justifyContent: 'center' }}
-                  onClick={() => handleRazorpayPay(true)}
-                  disabled={isCheckingOut}
-                >
-                  <Lock size={15} />
-                  <span>Authorize AP2 Auto-Pay</span>
-                </button>
-              )}
-
-              <button
-                className="nike-pill-btn primary-black"
-                style={{ width: '100%', justifyContent: 'center' }}
-                onClick={() => handleRazorpayPay(false)}
-                disabled={items.length === 0 || isCheckingOut}
-              >
+              {recovering ? <div role="status">Checking for an existing checkout…</div> : pending ? <>
+                {quote?.ref === pending && <div>
+                  <strong>{quote.ap2 ? 'Approved AP2 bag' : 'Original checkout'} · ₹{(quote.amount / 100).toFixed(2)}</strong>
+                  <div>{quote.items.map(i => i.quantity + ' × ' + i.name).join(', ')}</div>
+                  <div>Deliver to {quote.address}</div>
+                </div>}
+                <div role="status">Checkout awaiting confirmation. Your items are held for up to 15 minutes.</div>
+                <button className="nike-pill-btn primary-black" disabled={isCheckingOut} onClick={() => checkStatus()}>Check payment status</button>
+                {!demo && <button className="nike-pill-btn secondary-white" disabled={isCheckingOut} onClick={() => checkStatus(false,true)}>Resume Razorpay checkout</button>}
+                {demo && <button className="nike-pill-btn secondary-white" disabled={isCheckingOut} onClick={() => checkStatus(true)}>Cancel demo checkout</button>}
+              </> : <>
+              {items.length > 0 && <button className="nike-pill-btn secondary-white"
+                disabled={!serviceStatus || isCheckingOut || address.trim().length < 8 || total>25000}
+                onClick={() => setReview(true)}>{total>25000 ? 'AP2 limit ₹25,000 · Use standard checkout' : 'Review AP2 checkout'}</button>}
+              <button className="nike-pill-btn primary-black" style={{ width:'100%', justifyContent:'center' }}
+                onClick={() => beginCheckout(false)} disabled={!serviceStatus || !items.length || isCheckingOut || address.trim().length < 8}>
                 <CreditCard size={17} />
-                <span>{isCheckingOut ? 'Opening Gateway...' : (serviceStatus?.payment_mode === 'demo' ? 'Demo checkout' : 'Secure checkout')}</span>
-              </button>
+                <span>{isCheckingOut ? 'Opening checkout…' : (demo ? 'Demo checkout' : serviceStatus?.razorpay_test ? 'Razorpay test checkout' : 'Pay with Razorpay')}</span>
+              </button></>}
             </div>
-
           </div>
         </div>
       </div>
 
-      {/* Simulator Modal Fallback */}
-      {simModalData && (
-        <div className="nike-bag-backdrop" onClick={() => setSimModalData(null)}>
-          <div className="modal-content-box" style={{ maxWidth: '420px', background: '#fff', color: '#111', margin: 'auto' }} onClick={(e) => e.stopPropagation()}>
-            <div className="modal-header" style={{ borderColor: '#e5e5e5' }}>
-              <h3 style={{ color: '#111', fontFamily: 'var(--font-display)', textTransform: 'uppercase' }}>
-                Nova Demo Checkout
-              </h3>
-              <button className="drawer-close-btn" onClick={() => setSimModalData(null)}>
-                <X size={18} />
-              </button>
-            </div>
-            <div className="modal-body" style={{ textAlign: 'center' }}>
-              <div style={{ fontSize: '0.85rem', color: '#707072' }}>Total Payable:</div>
-              <div style={{ fontFamily: 'var(--font-display)', fontSize: '2.5rem', fontWeight: 900, color: '#111' }}>
-                ₹{(simModalData.orderData.amount / 100).toFixed(2)}
-              </div>
-              <span style={{ fontSize: '0.72rem', background: '#f5f5f5', color: '#111', padding: '0.2rem 0.6rem', borderRadius: '9999px', fontWeight: 700 }}>
-                Demo only • No money is charged
-              </span>
-
-              <button
-                className="nike-pill-btn primary-black"
-                disabled={isCheckingOut}
-                style={{ width: '100%', marginTop: '1.5rem' }}
-                onClick={() => finalizePayment({
-                  razorpay_order_id: simModalData.orderData.razorpay_order_id,
-                  razorpay_payment_id: `pay_demo_${Date.now()}`,
-                  razorpay_signature: 'sandbox_verified'
-                }, simModalData.isAuthorizeMode)}
-              >
-                Complete Payment
-              </button>
-            </div>
-          </div>
+      {review && <Modal isOpen title="Review AP2 checkout" maxWidth="450px" onClose={() => { if (!busy.current) setReview(false); }}>
+        <div className="demo-review">
+          <strong>₹{total.toFixed(2)}</strong>
+          {items.map(item => <span key={item.id}>{item.quantity} × {item.PRODUCT_NAME} · ₹{item.item_total.toFixed(2)}</span>)}
+          <span>Deliver to {address}</span>
+          <p>Approve this exact bag and one payment to Nova. No recurring payments. {demo ? 'Demo only.' : serviceStatus?.razorpay_test ? 'Razorpay test mode. No real money is charged.' : 'Complete payment in Razorpay.'}</p>
+          <button className="nike-pill-btn primary-black" disabled={isCheckingOut || !items.length || total>25000}
+            onClick={() => beginCheckout(true)}>{demo ? 'Approve demo checkout' : 'Approve and open Razorpay'}</button>
         </div>
-      )}
+      </Modal>}
+      {simModalData && <Modal isOpen title="Nova demo checkout" maxWidth="420px" onClose={() => checkStatus(true)}>
+        <div className="demo-review">
+          <strong>₹{(simModalData.amount / 100).toFixed(2)}</strong>
+          <span>{simModalData.cart.item_count} item(s) for {currentUser.name}</span>
+          <span>{address}</span>
+          <span>Demo only • No money is charged</span>
+          <button className="nike-pill-btn primary-black" disabled={isCheckingOut} onClick={() => finalizePayment({
+            razorpay_order_id:simModalData.razorpay_order_id,
+            razorpay_payment_id:'pay_demo_' + crypto.randomUUID(),
+            razorpay_signature:'sandbox_verified'
+          })}>Complete Payment</button>
+        </div>
+      </Modal>}
     </>
   );
 }

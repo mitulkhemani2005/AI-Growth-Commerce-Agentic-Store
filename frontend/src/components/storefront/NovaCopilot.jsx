@@ -1,29 +1,73 @@
-import React, { useState, useRef, useEffect } from 'react';
-import { Send, X, Zap } from 'lucide-react';
-import confetti from 'canvas-confetti';
-import { api } from '../../api/client';
+import React, { useCallback, useState, useRef, useEffect } from 'react';
+import { Send, X, Zap, RotateCcw } from 'lucide-react';
+
+import { api, novaChatSessionKey } from '../../api/client';
 import MessageText from '../shared/MessageText';
 import { useStore } from '../../context/StoreContext';
 
 const QUICK_CHIPS = [
-  { label: '⚡ 1-Click AP2 Checkout', prompt: 'Checkout my cart now using AP2 tokenized protocol' },
-  { label: '🎧 Find accessories', prompt: 'Recommend accessories that go with my cart' },
-  { label: '⚡ Dynamic Deals', prompt: 'Which hardware currently has the best dynamic pricing?' },
-  { label: '💻 M3 Titanium Laptops', prompt: 'Show me premium titanium laptops with specs' },
-  { label: '📦 Track My Orders', prompt: 'What is the real-time shipping status of my orders?' }
+  { label: 'Review checkout', prompt: 'Review my checkout' },
+  { label: 'Find accessories', prompt: 'Recommend accessories that go with my cart' },
+  { label: 'Lowest price', prompt: 'Which product is cheapest?' },
+  { label: 'Find laptops', prompt: 'Show me laptops' },
+  { label: 'Track my orders', prompt: 'What is the real-time shipping status of my orders?' }
 ];
 
 export default function NovaCopilot({ isOpen, setIsOpen }) {
-  const { currentUser, refreshCart, refreshOrders, setIsCartOpen } = useStore();
-  const [messages, setMessages] = useState([
-    {
+  const { currentUser, refreshCart, refreshOrders, setIsCartOpen, showToast } = useStore();
+  const [welcome] = useState({
       role: 'assistant',
-      content: `Hey **${currentUser.name.split(' ')[0]}**! I am **Nova**, your Autonomous AI Commerce Copilot.\n\nI can compare specs, recommend bundle cross-sells, check carrier tracking, or place instant 1-click orders using your **AP2 protocol mandate**.`
-    }
-  ]);
+      content: `Hey **${currentUser.name.split(' ')[0]}**! I’m **Nova**, your shopping assistant.\n\nTry “show laptops”, “compare the first two”, then “add the second one to my bag”. You confirm purchases in your bag.`
+    });
+  const [messages, setMessages] = useState([welcome]);
   const [inputVal, setInputVal] = useState('');
   const [isTyping, setIsTyping] = useState(false);
   const scrollRef = useRef(null);
+  const [loading, setLoading] = useState(false);
+  const sessionId = useRef(null);
+  const sessionKey = novaChatSessionKey(currentUser.id);
+  const getSession = useCallback(() => {
+    if (!sessionId.current) {
+      sessionId.current = sessionStorage.getItem(sessionKey) || crypto.randomUUID();
+      sessionStorage.setItem(sessionKey, sessionId.current);
+    }
+    return sessionId.current;
+  }, [sessionKey]);
+  useEffect(() => {
+    if (!isOpen || currentUser.id === 'guest') return;
+    let active = true;
+    const id = getSession();
+    setLoading(true);
+    api.chatHistory(currentUser.id, false, id).then(({messages: saved}) => {
+      if (active && sessionId.current === id) setMessages([welcome, ...saved]);
+    }).catch(() => {
+      if (active && sessionId.current === id) showToast('Could not load previous messages.', 'error');
+    }).finally(() => {
+      if (active && sessionId.current === id) setLoading(false);
+    });
+    return () => { active = false; };
+  }, [currentUser.id, getSession, isOpen, showToast, welcome]);
+  const reset = useCallback(() => {
+    const id = sessionId.current;
+    sessionId.current = null;
+    if (sessionStorage.getItem(sessionKey) === id) sessionStorage.removeItem(sessionKey);
+    setMessages([welcome]);
+    setInputVal('');
+    setLoading(false);
+    setIsTyping(false);
+    if (id) void api.chatHistory(currentUser.id, true, id).catch(() => {});
+  }, [currentUser.id, sessionKey, welcome]);
+  const close = useCallback(() => {
+    reset();
+    setIsOpen(false);
+  }, [reset, setIsOpen]);
+  const alive = useRef(true);
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  useEffect(() => {
+    const escape = event => { if (event.key === 'Escape') close(); };
+    if (isOpen) window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [isOpen, close]);
 
   useEffect(() => {
     if (scrollRef.current) {
@@ -33,60 +77,20 @@ export default function NovaCopilot({ isOpen, setIsOpen }) {
 
   const handleSend = async (promptToSend = inputVal) => {
     const prompt = promptToSend.trim();
-    if (!prompt || isTyping) return;
+    if (!prompt || isTyping || loading) return;
+    if (currentUser.id === 'guest') { showToast('Sign in to chat with Nova.', 'error'); return; }
+    const id = getSession();
+    const isCurrent = () => alive.current && sessionId.current === id;
 
     setInputVal('');
     const newMessages = [...messages, { role: 'user', content: prompt }];
     setMessages(newMessages);
     setIsTyping(true);
 
-    // Direct conversational checkout detection
-    const promptLower = prompt.toLowerCase();
-    if (promptLower.includes('checkout') && promptLower.includes('ap2')) {
-      try {
-        const checkoutRes = await api.conversationalCheckout({
-          user_id: currentUser.id,
-          payment_method: 'AP2',
-          shipping_address: currentUser.address
-        });
-
-        if (checkoutRes.success) {
-          try {
-            confetti({ particleCount: 70, spread: 50, origin: { y: 0.7 } });
-          } catch (e) {}
-
-          setMessages(prev => [
-            ...prev,
-            {
-              role: 'assistant',
-              content: `🎉 **Order Confirmed via 1-Click AP2 Protocol!**\n\n- **Order ID**: \`${checkoutRes.order_id}\`\n- **Total Paid**: ₹${checkoutRes.total?.toFixed(2)} (0% Tax Free)\n- **Carrier Tracking**: \`${checkoutRes.tracking_number}\` (Bluedart Express)\n- **Status**: \`Confirmed\` (Stock automatically reserved)\n\nYour mandate was cryptographically validated with zero popup interruption!`
-            }
-          ]);
-          await Promise.all([refreshCart(), refreshOrders()]);
-          setIsTyping(false);
-          return;
-        }
-      } catch (chkErr) {
-        setMessages(prev => [
-          ...prev,
-          {
-            role: 'assistant',
-            content: `⚠️ **Conversational Checkout Error:** ${chkErr.message}\n\nPlease verify that your bag is not empty and that total spend is within the ₹25,000 AP2 safety bound.`
-          }
-        ]);
-        setIsTyping(false);
-        return;
-      }
-    }
-
     try {
-      const history = newMessages
-        .slice(-6)
-        .map(m => ({ role: m.role, content: m.content }));
+      const res = await api.chatWithNova(prompt, currentUser.id, id);
 
-      const res = await api.chatWithNova(prompt, currentUser.id, history);
-
-      setMessages(prev => [
+      if (isCurrent()) setMessages(prev => [
         ...prev,
         {
           role: 'assistant',
@@ -95,20 +99,24 @@ export default function NovaCopilot({ isOpen, setIsOpen }) {
         }
       ]);
 
+      if (res.tool_calls?.some(tool => ['add_to_cart','remove_from_cart','apply_coupon','view_cart'].includes(tool.name))) {
+        await refreshCart();
+      }
+      if (res.tool_calls?.some(tool => ['track_order','view_order_history'].includes(tool.name))) await refreshOrders();
+      if (!isCurrent()) return;
       if (res.checkout_payload?.needs_razorpay_checkout) {
+        if (res.checkout_payload.ap2) sessionStorage.setItem('novaAP2:' + currentUser.id,'1');
         setIsOpen(false);
         setIsCartOpen(true);
       }
-      if (res.tool_calls && res.tool_calls.length > 0) {
-        await Promise.all([refreshCart(), refreshOrders()]);
-      }
+
     } catch (err) {
-      setMessages(prev => [
+      if (isCurrent()) setMessages(prev => [
         ...prev,
         { role: 'assistant', content: `⚠️ **Error:** ${err.message}` }
       ]);
     } finally {
-      setIsTyping(false);
+      if (isCurrent()) setIsTyping(false);
     }
   };
 
@@ -135,8 +143,12 @@ export default function NovaCopilot({ isOpen, setIsOpen }) {
               <Zap size={16} style={{ color: '#d4ff00' }} />
               <h4>Nova AI Copilot</h4>
             </div>
-            <button
-              onClick={() => setIsOpen(false)}
+            <button aria-label="Clear Nova conversation" title="Clear conversation" onClick={reset} disabled={isTyping || loading}
+              style={{marginLeft:'auto',marginRight:12,background:'transparent',border:0,color:'inherit',cursor:'pointer'}}>
+              <RotateCcw size={16} />
+            </button>
+            <button aria-label="Close Nova"
+              onClick={close}
               style={{ background: 'transparent', border: 'none', color: 'var(--text-primary)', cursor: 'pointer' }}
             >
               <X size={18} />
@@ -223,7 +235,7 @@ export default function NovaCopilot({ isOpen, setIsOpen }) {
               <button
                 key={idx}
                 onClick={() => handleSend(chip.prompt)}
-                disabled={isTyping}
+                disabled={isTyping || loading}
                 style={{
                   whiteSpace: 'nowrap',
                   fontSize: '0.74rem',
@@ -252,7 +264,7 @@ export default function NovaCopilot({ isOpen, setIsOpen }) {
           >
             <input
               type="text"
-              placeholder="Ask about a product or your order…"
+              aria-label="Message Nova" disabled={loading || isTyping} placeholder="Ask about a product or your order…"
               value={inputVal}
               onChange={(e) => setInputVal(e.target.value)}
               style={{
@@ -268,7 +280,7 @@ export default function NovaCopilot({ isOpen, setIsOpen }) {
             />
             <button
               type="submit"
-              disabled={!inputVal.trim() || isTyping}
+              disabled={!inputVal.trim() || isTyping || loading}
               style={{
                 background: 'var(--cyber-cyan)',
                 color: '#050811',

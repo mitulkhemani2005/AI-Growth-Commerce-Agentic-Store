@@ -1,3 +1,4 @@
+from backend.async_store import AsyncJSONStore
 from backend.config import DATA_DIR, data_file
 """
 Reinforcement Learning (RL) Engine for AI Agents
@@ -355,7 +356,7 @@ class RLManager:
 
     def compute_review_manager_reward(self, before: Dict[str, Any], after: Dict[str, Any], action: str) -> float:
         """
-        Review Manager Reward:
+        Review and Feedback Reward:
         + Proactively detecting negative trends and alerting CEO
         + Synthesizing rich product sentiment
         """
@@ -462,20 +463,14 @@ class RLManager:
             os.makedirs(DATA_DIR, exist_ok=True)
             with self._lock:
                 data = {name: pol.to_dict() for name, pol in self._policies.items()}
-            tmp_path = RL_DATA_FILE + ".tmp"
-            with open(tmp_path, "w", encoding="utf-8") as f:
-                json.dump(data, f, indent=2, ensure_ascii=False)
-            os.replace(tmp_path, RL_DATA_FILE)
+            AsyncJSONStore(RL_DATA_FILE, dict).set(data)
             self._last_save = time.time()
         except Exception as e:
             print(f"[RLManager] Save failed: {e}", flush=True)
 
     def _load_from_disk(self):
-        if not os.path.exists(RL_DATA_FILE):
-            return
         try:
-            with open(RL_DATA_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
+            data = AsyncJSONStore(RL_DATA_FILE, dict).get()
             with self._lock:
                 for agent_name, d in data.items():
                     pol = AgentRLPolicy(agent_name)

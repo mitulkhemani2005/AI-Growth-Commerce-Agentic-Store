@@ -5,9 +5,12 @@ import threading
 from typing import List, Dict, Any, Optional
 
 from backend.async_store import AsyncJSONStore
+from backend.database import paise
+from backend.policy_engine import MIN_TREASURY_RESERVE
 
 INVENTORY_FILE = data_file("inventory.json")
 _lock = threading.RLock()
+restock_policy = AsyncJSONStore(data_file("restock_policy.json"), lambda: {"minimum": 2, "maximum": 10})
 
 
 class InventoryManager:
@@ -145,7 +148,7 @@ class InventoryManager:
         return variants
 
     @serialized
-    def deduct_stock(self, items_or_id: Any, quantity: Optional[int] = None) -> Dict[str, Any]:
+    def deduct_stock(self, items_or_id: Any, quantity: Optional[int] = None, reservation_id=None) -> Dict[str, Any]:
         """
         Atomically decrements STOCK_REMAINING for a list of items upon order placement.
         Accepts either list of items [{'id': ..., 'quantity': ...}] or (product_id, quantity).
@@ -177,7 +180,8 @@ class InventoryManager:
                 qty = item.get("quantity", 1)
                 if p_id not in products_map:
                     return {"success": False, "error": f"Product ID {p_id} not found."}
-                current_stock = products_map[p_id].get("STOCK_REMAINING", 0)
+                from backend.reservations import committed
+                current_stock = products_map[p_id].get("STOCK_REMAINING", 0) - committed(reservation_id)[p_id]
                 if current_stock < qty:
                     p_name = products_map[p_id].get("PRODUCT_NAME", p_id)
                     return {
@@ -208,7 +212,7 @@ class InventoryManager:
                         from backend.events import emit_store_event, EventType
                         emit_store_event(
                             event_type=EventType.PRODUCT_LOW_STOCK,
-                            source_agent="Inventory Manager Agent",
+                            source_agent="Inventory Manager",
                             payload={
                                 "product_id": u.get("id"),
                                 "product_name": u.get("PRODUCT_NAME"),
@@ -274,6 +278,9 @@ class InventoryManager:
             target = None
             for p in products:
                 if p.get("id") == product_id or p.get("PRODUCT_NAME", "").lower() == product_id.lower():
+                    from backend.reservations import committed
+                    if new_stock < committed()[p["id"]]:
+                        return {"success": False, "error": "Stock is reserved for checkout."}
                     p["STOCK_REMAINING"] = max(0, int(new_stock))
                     found = True
                     target = p
@@ -323,7 +330,7 @@ class InventoryManager:
                     from backend.events import emit_store_event, EventType
                     emit_store_event(
                         event_type=EventType.PRICE_CHANGED,
-                        source_agent="Price Manager Agent",
+                        source_agent="Price Manager",
                         payload={
                             "product_id": target["id"],
                             "product_name": target["PRODUCT_NAME"],
@@ -368,7 +375,22 @@ class InventoryManager:
             }
 
     @serialized
-    def acquire_wholesale_stock(self, product_identifier: str, quantity: int, actor: str = "CEO Agent") -> Dict[str, Any]:
+    def replenish_minimum(self, product_id: str, actor: str) -> Dict[str, Any]:
+        from backend.reservations import committed
+
+        product = self.get_product_by_id(product_id)
+        if not product:
+            return {"success": False, "error": f"Product '{product_id}' not found."}
+        available = int(product["STOCK_REMAINING"]) - committed().get(product_id, 0)
+        quantity = restock_policy.get()["minimum"] - available
+        if quantity <= 0:
+            return {"success": True, "quantity_acquired": 0}
+        return self.acquire_wholesale_stock(product_id, quantity, actor, affordable=True)
+
+    @serialized
+    def acquire_wholesale_stock(
+        self, product_identifier: str, quantity: int, actor: str = "CEO", *, affordable: bool = False,
+    ) -> Dict[str, Any]:
         """
         Acquires inventory stock at wholesale BASE_PRICE using the store Treasury Bank Balance.
         Deducts cost from CEO bank balance and increments stock units upon successful treasury transaction.
@@ -380,15 +402,24 @@ class InventoryManager:
             target = None
             ident_clean = product_identifier.lower().strip()
             for p in products:
-                if p.get("id", "").lower() == ident_clean or ident_clean in p.get("PRODUCT_NAME", "").lower():
+                if ident_clean and (p.get("id", "").lower() == ident_clean or ident_clean in p.get("PRODUCT_NAME", "").lower()):
                     target = p
                     found = True
                     break
             if not found:
                 return {"success": False, "error": f"Product '{product_identifier}' not found in catalog."}
 
-            qty = max(1, int(quantity))
+            maximum = restock_policy.get()["maximum"]
+            room = maximum - int(target.get("STOCK_REMAINING", 0))
+            qty = min(int(quantity), room)
+            if qty <= 0:
+                return {"success": False, "error": f"No stock can be added within the configured maximum of {maximum} units."}
             base_price = float(target.get("BASE_PRICE", target.get("PRICE", 1.0)))
+            if affordable and paise(base_price) > 0:
+                balance = paise(treasury_manager.get_summary()["bank_balance"] - MIN_TREASURY_RESERVE)
+                qty = min(qty, balance // paise(base_price))
+                if qty <= 0:
+                    return {"success": False, "error": "The treasury cannot afford one unit while preserving its reserve."}
 
             # Deduct funds from Treasury Bank Balance at Base Wholesale Price
             spend_res = treasury_manager.spend_for_stock(
@@ -410,7 +441,7 @@ class InventoryManager:
                 from backend.events import emit_store_event, EventType
                 emit_store_event(
                     event_type=EventType.INVENTORY_RESTOCKED,
-                    source_agent="Inventory Manager Agent",
+                    source_agent="Inventory Manager",
                     payload={
                         "product_id": target["id"],
                         "product_name": target["PRODUCT_NAME"],

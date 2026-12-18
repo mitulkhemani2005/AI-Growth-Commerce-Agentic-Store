@@ -2,27 +2,24 @@ import MessageText from '../shared/MessageText';
 import React, { useState, useRef, useEffect } from 'react';
 import { Crown, Send, Zap, RotateCcw, Wrench } from 'lucide-react';
 import { api } from '../../api/client';
-import { useAdmin } from '../../context/AdminContext';
 import { useStore } from '../../context/StoreContext';
 
 const ADMIN_CHIPS = [
-  { label: '👔 CEO Briefing', prompt: 'CEO, provide an executive strategic briefing on store health and team alignment.' },
-  { label: '🏷️ Discount Mobiles 10%', prompt: 'Price manager, discount Mobiles by 10% while strictly enforcing the BASE_PRICE floor.' },
-  { label: '📦 Restock Low Stock', prompt: 'Inventory manager, audit warehouse and restock all low inventory items.' },
-  { label: '🚚 Dispatch Logistics', prompt: 'Dispatcher, assign carrier tracking numbers and dispatch all confirmed orders.' },
-  { label: '💰 Audit Financials', prompt: 'Finance manager, audit revenue, GMV, profit margins, and refund rate.' },
-  { label: '⭐ Sentiment Analysis', prompt: 'Review manager, analyze customer sentiment and summarize reviews.' }
+  {label:'Store briefing', prompt:'Summarize current store performance.'},
+  {label:'Revenue', prompt:'What is current revenue and order volume?'},
+  {label:'Treasury', prompt:'What is my treasury balance?'},
+  {label:'Stock risks', prompt:'How many products are low on stock?'},
+  {label:'Inventory planning', prompt:'Explain how to prioritize replenishment using current store metrics.'}
 ];
 
 const INITIAL_MESSAGE = {
   role: 'assistant',
-  content: `Welcome, Store Owner! I am your **Omnipotent AI Executive Command Agent**.\n\nI hold direct executive authority over all 7 autonomous specialist agents, databases, and closed-loop treasury.\n\nYou can issue direct strategic directives in natural language to any agent:\n- 👔 **CEO**: *"CEO, give me a strategic briefing and team alignment report"*\n- 🏷️ **Price Manager**: *"Discount Mobiles by 10% keeping base floor"*\n- 📦 **Inventory Manager**: *"Restock 20 units of NOVA ZenBook"*\n- 💰 **Finance Manager**: *"Audit store revenue and refund liability"*`,
+  content: 'Ask about revenue, order volume or inventory health. I can read store metrics and explain them. Use the Operations controls to confirm changes.',
   timestamp: new Date().toLocaleTimeString()
 };
 
 export default function CEOChatTab() {
-  const { loadAllAdminData } = useAdmin();
-  const { refreshCatalog, refreshOrders } = useStore();
+  const { showToast } = useStore();
 
   const [messages, setMessages] = useState([INITIAL_MESSAGE]);
   const [inputVal, setInputVal] = useState('');
@@ -35,13 +32,25 @@ export default function CEOChatTab() {
     }
   }, [messages, isTyping]);
 
-  const handleClearChat = () => {
-    setMessages([INITIAL_MESSAGE]);
+  const [loading,setLoading] = useState(true);
+  useEffect(() => {
+    let active = true;
+    api.chatHistory().then(({messages: saved}) => {
+      if (active) setMessages([INITIAL_MESSAGE, ...saved.map(m => ({...m,timestamp:new Date(m.at).toLocaleTimeString()}))]);
+    }).catch(() => { if (active) showToast('Could not load owner messages.', 'error'); })
+      .finally(() => { if (active) setLoading(false); });
+    return () => { active = false; };
+  }, [showToast]);
+  const handleClearChat = async () => {
+    setLoading(true);
+    try { await api.chatHistory(null,true); setMessages([INITIAL_MESSAGE]); }
+    catch (error) { showToast(error.message,'error'); }
+    finally { setLoading(false); }
   };
 
   const handleSend = async (promptToSend = inputVal) => {
     const prompt = promptToSend.trim();
-    if (!prompt || isTyping) return;
+    if (!prompt || isTyping || loading) return;
 
     setInputVal('');
     const userMsg = {
@@ -54,7 +63,7 @@ export default function CEOChatTab() {
     setIsTyping(true);
 
     try {
-      const history = newMessages
+      const history = messages.slice(1)
         .slice(-6)
         .map(m => ({ role: m.role, content: m.content }));
 
@@ -64,20 +73,19 @@ export default function CEOChatTab() {
         ...prev,
         {
           role: 'assistant',
-          content: res.response || res.message || 'Directive processed successfully.',
+          content: res.response || res.message || 'The assistant returned no answer. Please try again.',
           toolCalls: res.tool_calls || res.tools_executed || [],
           timestamp: new Date().toLocaleTimeString()
         }
       ]);
 
-      // Sync backend state
-      await Promise.all([loadAllAdminData(), refreshCatalog(), refreshOrders()]);
+
     } catch (err) {
       setMessages(prev => [
         ...prev,
         {
           role: 'assistant',
-          content: `⚠️ **Command Execution Error:** ${err.message}`,
+          content: `⚠️ **Chat error** ${err.message}`,
           timestamp: new Date().toLocaleTimeString()
         }
       ]);
@@ -91,21 +99,21 @@ export default function CEOChatTab() {
       <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', flexWrap: 'wrap', gap: '1rem' }}>
         <div>
           <h2 style={{ fontFamily: 'var(--font-display)', fontSize: '1.4rem', fontWeight: 800, color: 'var(--text-primary)' }}>
-            👑 Omnipotent Store Owner AI Command Center
+            Owner briefing
           </h2>
-          <p style={{ fontSize: '0.82rem', color: '#94a3b8' }}>
-            Direct Natural Language & Multi-Agent Executive Command over all 7 specialist agents, databases & treasury.
+          <p style={{ fontSize: '0.82rem', color: '#526854' }}>
+            Read-only advice grounded in store data.
           </p>
         </div>
 
         <button
           className="action-btn"
           style={{ fontSize: '0.74rem' }}
-          onClick={handleClearChat}
+          onClick={handleClearChat} disabled={loading || isTyping}
           title="Reset conversation"
         >
           <RotateCcw size={12} />
-          <span>Clear Console</span>
+          <span>Clear conversation</span>
         </button>
       </div>
 
@@ -119,10 +127,10 @@ export default function CEOChatTab() {
                 <div className={`bubble-avatar ${isAgent ? 'copilot' : 'user'}`}>
                   {isAgent ? <Crown size={15} style={{ color: '#f59e0b' }} /> : '👑'}
                 </div>
-                <div className="bubble-content">
+                <div className="bubble-content" style={{color: '#263e30', overflowWrap: 'anywhere'}}>
                   <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: '0.35rem', gap: '1rem' }}>
                     <strong style={{ fontSize: '0.74rem', color: isAgent ? '#92733b' : '#7a6f50', textTransform: 'uppercase', letterSpacing: '0.04em' }}>
-                      {isAgent ? 'Omnipotent CEO Command Agent' : 'Store Owner Direct Directive'}
+                      {isAgent ? 'CEO' : 'Store owner'}
                     </strong>
                     {msg.timestamp && (
                       <span style={{ fontSize: '0.68rem', color: '#64748b', fontFamily: 'monospace' }}>
@@ -138,8 +146,8 @@ export default function CEOChatTab() {
                   {/* Tool execution badges */}
                   {Array.isArray(msg.toolCalls) && msg.toolCalls.length > 0 && (
                     <div style={{ marginTop: '0.75rem', paddingTop: '0.5rem', borderTop: '1px solid rgba(255, 255, 255, 0.08)', display: 'flex', flexDirection: 'column', gap: '0.35rem' }}>
-                      <span style={{ fontSize: '0.68rem', color: '#94a3b8', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
-                        Executed Multi-Agent System Tools:
+                      <span style={{ fontSize: '0.68rem', color: '#526854', textTransform: 'uppercase', letterSpacing: '0.03em' }}>
+                        Data sources
                       </span>
                       {msg.toolCalls.map((tc, tIdx) => (
                         <div key={tIdx} style={{
@@ -172,20 +180,20 @@ export default function CEOChatTab() {
               </div>
               <div className="bubble-content" style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
                 <span className="pulse-dot" style={{ width: '8px', height: '8px' }}></span>
-                <span style={{ fontSize: '0.8rem', color: '#94a3b8' }}>CEO Agent is coordinating with specialist fleet & validating invariants...</span>
+                <span style={{ fontSize: '0.8rem', color: '#526854' }}>Checking store metrics…</span>
               </div>
             </div>
           )}
         </div>
 
         {/* Quick Suggestion Chips */}
-        <div style={{ padding: '0.65rem 1.25rem', background: 'rgba(8, 12, 21, 0.65)', borderTop: '1px solid rgba(255, 255, 255, 0.06)', display: 'flex', gap: '0.5rem', overflowX: 'auto' }}>
+        <div style={{ padding: '0.65rem 1.25rem', background: 'var(--bg-surface)', borderTop: '1px solid var(--border-subtle)', display: 'flex', gap: '0.5rem', overflowX: 'auto' }}>
           {ADMIN_CHIPS.map((chip, idx) => (
             <button
               key={idx}
               className="quick-chip-btn"
               onClick={() => handleSend(chip.prompt)}
-              disabled={isTyping}
+              disabled={isTyping || loading}
             >
               <Zap size={11} />
               <span>{chip.label}</span>
@@ -204,15 +212,15 @@ export default function CEOChatTab() {
           <input
             type="text"
             className="chat-text-input"
-            placeholder="Give a strategic order to any specialist AI agent or database..."
+            aria-label="Message the CEO" disabled={loading || isTyping} placeholder="Ask about sales, orders or inventory…"
             value={inputVal}
             onChange={(e) => setInputVal(e.target.value)}
           />
           <button
             type="submit"
             className="chat-send-btn"
-            disabled={!inputVal.trim() || isTyping}
-            title="Send Directive"
+            disabled={!inputVal.trim() || isTyping || loading}
+            title="Send message"
           >
             <Send size={16} />
           </button>

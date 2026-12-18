@@ -1,4 +1,6 @@
 from backend.config import DATA_DIR, data_file
+from backend.access import buyer_mode
+from backend.database import paise
 """
 Autonomous AI Buyer Fleet & Continuous Integration / QA Invariant Testing
 =========================================================================
@@ -13,6 +15,7 @@ import os
 import random
 import threading
 import time
+from uuid import uuid4
 from datetime import datetime, timezone
 from typing import List, Dict, Any, Optional
 
@@ -125,18 +128,14 @@ class BuyerAgentsFleet:
         self._ensure_files()
 
     def _ensure_files(self):
+        from backend.access import demo_features
+        if not demo_features():
+            return
         data = self.store.get()
         if not data:
             self.store.set(list(DEFAULT_BUYER_PERSONAS))
 
-        users = []
-        if os.path.exists(USERS_FILE):
-            try:
-                with open(USERS_FILE, "r", encoding="utf-8") as f:
-                    users = json.load(f)
-            except Exception:
-                users = []
-
+        users = AsyncJSONStore(USERS_FILE, list).get()
         user_ids = {u.get("user_id") for u in users}
         for b in DEFAULT_BUYER_PERSONAS:
             if b["id"] not in user_ids:
@@ -156,13 +155,8 @@ class BuyerAgentsFleet:
                         "ap2_preauthorized": True
                     }
                 })
-        try:
-            if len(users) == len(user_ids):
-                return
-            with open(USERS_FILE, "w", encoding="utf-8") as f:
-                json.dump(users, f, indent=2)
-        except Exception:
-            pass
+        if len(users) != len(user_ids):
+            AsyncJSONStore(USERS_FILE, list).set(users)
 
     def _read_buyers(self) -> List[Dict[str, Any]]:
         return self.store.get()
@@ -358,8 +352,92 @@ class BuyerAgentsFleet:
     # AUTONOMOUS BUYER SIMULATION & PURCHASING
     # =================================================================
 
-    async def execute_buyer_step(self, buyer_id: str) -> Dict[str, Any]:
-        """Executes single autonomous purchasing or return cycle for buyer persona."""
+    async def execute_buyer_step(self, buyer_id: str, *, run_id=None) -> Dict[str, Any]:
+        """Run one shopper cycle and persist its next due time, including failed attempts."""
+        mode = buyer_mode()
+        if mode == "unavailable":
+            return {"success": False, "error": "Buyer simulation is unavailable in this payment profile."}
+        if mode == "razorpay_test":
+            result = await self._gateway_buyer(buyer_id, run_id or uuid4().hex)
+        else:
+            result = await self._demo_buyer(buyer_id)
+        await self.store.mutate_async(lambda rows: self._schedule_after_run(rows, buyer_id, result))
+        return result
+
+    @staticmethod
+    def _schedule_after_run(rows, buyer_id, result):
+        now = time.time()
+        for buyer in rows:
+            if buyer["id"] != buyer_id:
+                continue
+            interval = int(buyer.get("interval_seconds") or result.get("next_delay_seconds") or 60)
+            buyer.update(last_action_ts=now, next_purchase_ts=now + interval, next_delay_seconds=interval)
+        return rows
+
+    def set_interval(self, buyer_id, interval):
+        def update(rows):
+            for buyer in rows:
+                if buyer_id == "all" or buyer["id"] == buyer_id:
+                    buyer.update(interval_seconds=interval, next_purchase_ts=time.time() + interval,
+                                 next_delay_seconds=interval)
+            return rows
+        self.store.mutate(update)
+
+    async def _gateway_buyer(self, buyer_id, run_id):
+        from fastapi import HTTPException
+        from backend.buyer_checkout import run
+
+        buyer = await self.get_buyer_by_id_async(buyer_id)
+        if not buyer:
+            return {"success": False, "error": "Buyer not found."}
+        address = os.getenv("NOVA_LOCAL_API_URL", "http://127.0.0.1:" + os.getenv("PORT", "8000"))
+        await self._set_buyer_status(buyer_id, "Opening Razorpay test checkout")
+        try:
+            order = await run(buyer, run_id, address)
+        except HTTPException as exc:
+            await self._set_buyer_status(buyer_id, str(exc.detail))
+            return {"success": False, "buyer_id": buyer_id, "error": str(exc.detail)}
+        except Exception as exc:
+            error = "Timed out checking Razorpay." if isinstance(exc, TimeoutError) else str(exc) or type(exc).__name__
+            await self._set_buyer_status(buyer_id, error)
+            log_agent_action(f"AI Buyer ({buyer['name']})", "Razorpay test checkout failed", error)
+            return {"success": False, "buyer_id": buyer_id, "error": error}
+        order_id = order["order_id"]
+        await self._set_buyer_status(buyer_id, f"Razorpay test payment captured · {order_id}")
+        log_agent_action(f"AI Buyer ({buyer['name']})", "Razorpay test payment captured",
+                         f"{order_id} · ₹{order['total']:,.2f}", autonomous=True)
+        return {"success": True, "buyer_id": buyer_id, "action": "PURCHASE_COMPLETED",
+                "order_id": order_id, "total_spent": order["total"]}
+
+    async def _set_buyer_status(self, buyer_id, status):
+        await self.store.mutate_async(lambda rows: [
+            {**row, "status": status} if row["id"] == buyer_id else row for row in rows
+        ])
+
+    def gateway_buyers(self):
+        """Project buyer metrics from confirmed gateway orders, excluding legacy simulations."""
+        rows = order_manager.get_all_orders()
+        buyers = []
+        for buyer in self.get_all_buyers():
+            orders = [o for o in rows if o["user_id"] == buyer["id"]
+                      and o.get("payment_details", {}).get("test_mode")
+                      and o["payment_details"].get("ap2_transaction_id")]
+            paid = [o for o in orders if o["status"] not in {"Refunded", "Cancelled"}]
+            latest = orders[0] if orders else None
+            buyers.append({**{k: v for k, v in buyer.items() if k not in {"last_simulation", "simulated_orders"}},
+                           "status": ("Ready for Razorpay test checkout" if buyer.get("status", "").startswith("Simulated ")
+                                      else buyer.get("status", "Ready for Razorpay test checkout")),
+                           "orders_count": len(orders), "returns_count": sum(o["status"] == "Refunded" for o in orders),
+                           "total_spent": sum(paise(o["total"]) for o in paid) / 100, "reviews_written": 0,
+                           "last_gateway_order": ({"order_id": latest["order_id"], "status": latest["status"],
+                                                   "amount": latest["total"], "items": latest["items"],
+                                                   "razorpay_order_id": latest.get("razorpay_order_id"),
+                                                   "razorpay_payment_id": latest.get("razorpay_payment_id"),
+                                                   "razorpay_receipt": latest.get("payment_details", {}).get("razorpay_receipt")}
+                                                  if latest else None)})
+        return buyers
+
+    async def _demo_buyer(self, buyer_id: str) -> Dict[str, Any]:
         buyers = await self._read_buyers_async()
         buyer = next((b for b in buyers if b["id"] == buyer_id), None)
         if not buyer:
@@ -395,38 +473,24 @@ class BuyerAgentsFleet:
                     }
 
         # 2. Autonomous Catalog Shopping & AP2 Checkout
-        preferred_cats = buyer.get("preferred_categories", ["Mobiles", "Laptops"])
+        from backend.buyer_checkout import choose_basket
+        from backend.reservations import committed
+
         all_products = await inventory_manager.get_all_products_async()
-
-        matching_products = [
-            p for p in all_products
-            if (p.get("PRODUCT_TYPE") in preferred_cats or not preferred_cats)
-            and int(p.get("STOCK_REMAINING", 0)) > 0
-        ]
-        if not matching_products:
-            matching_products = [p for p in all_products if int(p.get("STOCK_REMAINING", 0)) > 0]
-
-        if not matching_products:
+        basket = choose_basket(all_products, await asyncio.to_thread(committed), buyer.get("preferred_categories", []))
+        if not basket:
             buyer["status"] = "Waiting for warehouse restock"
             await self._write_buyers_async(buyers)
-            return {
-                "success": False,
-                "buyer_id": buyer_id,
-                "action": "WAIT_FOR_STOCK",
-                "next_delay_seconds": int(buyer.get("schedule_interval_seconds", 120)),
-                "message": "All preferred items out of stock."
-            }
-
-        selected_product = random.choice(matching_products)
-        qty = 1
-
+            return {"success": False, "buyer_id": buyer_id, "action": "WAIT_FOR_STOCK",
+                    "next_delay_seconds": int(buyer.get("interval_seconds") or 120),
+                    "message": "No available basket fits the checkout limit."}
+        products_by_id = {p["id"]: p for p in all_products}
+        selected_product = products_by_id[basket[0][0]]
         await cart_manager.clear_cart_async(buyer_id)
-        await cart_manager.add_to_cart_async(
-            user_id=buyer_id,
-            product_identifier=selected_product["id"],
-            quantity=qty,
-            size=selected_product.get("PRODUCT_SIZE", "Standard")
-        )
+        for sku, quantity in basket:
+            result = await cart_manager.add_to_cart_async(buyer_id, sku, quantity)
+            if not result.get("success"):
+                return {"success": False, "buyer_id": buyer_id, "error": result.get("error")}
 
         ap2_res = await payment_manager.execute_automated_preauthorized_payment_async(
             user_id=buyer_id,
@@ -471,10 +535,8 @@ class BuyerAgentsFleet:
 
         await self._write_buyers_async(buyers)
 
-        details = (
-            f"🛍️ AI Buyer {buyer['name']} ({buyer['persona_title']}) purchased {qty}x '{selected_product['PRODUCT_NAME']}' "
-            f"for ₹{order_total:,.2f} via AP2 + Razorpay Gateway (Order #{order_id}). Rated {rating}★."
-        )
+        purchased = ", ".join(f"{qty} × {products_by_id[sku]['PRODUCT_NAME']}" for sku, qty in basket)
+        details = f"{buyer['name']} purchased {purchased} for ₹{order_total:,.2f} in demo order {order_id}."
         log_agent_action(f"AI Buyer ({buyer['name']})", "Autonomous AP2 Purchase", details, [selected_product['id'], order_id], autonomous=True)
 
         return {
@@ -512,7 +574,7 @@ class BuyerAgentsFleet:
             resp = await asyncio.to_thread(
                 _call_ollama_sync,
                 "ollama",
-                os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b"),
+                os.environ.get("OLLAMA_MODEL", "qwen3:0.6b"),
                 [
                     {"role": "system", "content": f"You are {b_name} ({b_title}). Write a short 1-2 sentence product review in your distinct voice."},
                     {"role": "user", "content": prompt}
@@ -549,47 +611,37 @@ class BuyerAgentsFleet:
         return text, rating
 
     async def check_due_buyers(self) -> List[Dict[str, Any]]:
-        buyers = self._read_buyers()
-        now_ts = time.time()
-        results = []
-        executed_any = False
+        if buyer_mode() == "unavailable":
+            return []
+        now = time.time()
+        buyers = await self._read_buyers_async()
+        if any(not b.get("next_purchase_ts") for b in buyers):
+            def seed_schedule(rows):
+                for idx, buyer in enumerate(rows):
+                    if not buyer.get("next_purchase_ts"):
+                        delay = 3 + 8 * idx
+                        buyer.update(next_purchase_ts=now + delay, next_delay_seconds=delay)
+                return rows
+            buyers = await self.store.mutate_async(seed_schedule)
+        due = [b for b in buyers if float(b["next_purchase_ts"]) <= now]
+        if not due:
+            return []
+        next_buyer = min(due, key=lambda b: b["next_purchase_ts"])
+        try:
+            return [await self.execute_buyer_step(next_buyer["id"])]
+        except Exception:
+            await self.store.mutate_async(lambda rows: self._schedule_after_run(rows, next_buyer["id"], {}))
+            raise
 
-        min_int = max(15, int(os.environ.get("BUYER_MIN_INTERVAL_SECONDS", "30")))
-        max_int = max(min_int + 15, int(os.environ.get("BUYER_MAX_INTERVAL_SECONDS", "300")))
-
-        for idx, b in enumerate(buyers):
-            next_ts = float(b.get("next_purchase_ts") or 0.0)
-            if next_ts == 0.0:
-                stagger_delay = int(idx * (max_int / max(len(buyers), 1)) + random.uniform(10, 40))
-                b["next_purchase_ts"] = now_ts + stagger_delay
-                b["next_delay_seconds"] = stagger_delay
-                b["status"] = f"Browsing catalog (Next order in ~{stagger_delay}s)"
-                self._write_buyers(buyers)
-
-        for b in buyers:
-            next_ts = float(b.get("next_purchase_ts") or 0.0)
-            if now_ts >= next_ts:
-                if not executed_any:
-                    try:
-                        res = await self.execute_buyer_step(b["id"])
-                        results.append(res)
-                        executed_any = True
-                    except Exception as e:
-                        results.append({"buyer_id": b["id"], "success": False, "error": str(e)})
-                else:
-                    additional_delay = random.randint(20, 50)
-                    b["next_purchase_ts"] = now_ts + additional_delay
-                    b["next_delay_seconds"] = additional_delay
-                    self._write_buyers(buyers)
-
-        return results
-
-    async def run_all_buyers_step(self) -> Dict[str, Any]:
+    async def run_all_buyers_step(self, *, run_id=None) -> Dict[str, Any]:
         buyers = self._read_buyers()
         results = []
+        from backend.background_workers import background_worker
         for b in buyers:
+            if background_worker.resetting:
+                break
             try:
-                res = await self.execute_buyer_step(b["id"])
+                res = await self.execute_buyer_step(b["id"], run_id=run_id)
                 results.append(res)
                 await asyncio.sleep(0.5)
             except Exception as e:
@@ -608,7 +660,10 @@ class BuyerAgentsFleet:
                 b["orders_count"] = 0
                 b["returns_count"] = 0
                 b["reviews_written"] = 0
-                delay = int(idx * slot_size + random.randint(10, int(slot_size * 0.75)))
+                jitter = max(1, int(slot_size * 0.75))
+                delay = int(idx * slot_size + random.randint(1, jitter))
+                b.pop("last_simulation", None)
+                b.pop("simulated_orders", None)
                 delay = max(15, min(delay, max_window))
                 b["next_purchase_ts"] = now_ts + delay
                 b["next_delay_seconds"] = delay

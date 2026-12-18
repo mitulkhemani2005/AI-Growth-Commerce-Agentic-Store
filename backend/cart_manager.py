@@ -1,4 +1,5 @@
 from backend.transactions import serialized
+from backend.database import paise
 import asyncio
 from backend.config import DATA_DIR, data_file
 import os
@@ -28,6 +29,20 @@ class CartManager:
     async def _write_users_async(self, users: List[Dict[str, Any]]) -> None:
         return await asyncio.to_thread(self._write_users, users=users)
 
+    @serialized
+    def apply_coupon(self, user_id, code):
+        offers = {"GROWTH10": 10, "TECH15": 15, "VIP20": 20, "NOVA5": 5}
+        if code not in offers:
+            return {"success": False, "error": "Unknown coupon."}
+        users = self._read_users()
+        user = next((u for u in users if u["user_id"] == user_id), None)
+        if user is None:
+            user = {"user_id": user_id, "cart": []}
+            users.append(user)
+        user.update(coupon=code, coupon_percent=offers[code])
+        self._write_users(users)
+        return {"success": True, "coupon": code, "discount_percentage": offers[code], "cart": self.get_cart(user_id)}
+
     def get_user(self, user_id: str) -> Optional[Dict[str, Any]]:
         users = self._read_users()
         for u in users:
@@ -45,16 +60,20 @@ class CartManager:
 
         cart_items = user.get("cart", [])
         enriched_items = []
-        subtotal = 0.0
+        subtotal = 0
         total_items = 0
 
+        products = {p["id"]: p for p in inventory_manager.get_all_products()}
         for item in cart_items:
-            prod = inventory_manager.get_product_by_id(item["id"])
+            prod = products.get(item["id"])
             if prod:
                 qty = item.get("quantity", 1)
                 price = prod.get("PRICE", 0.0)
-                item_total = round(price * qty, 2)
-                subtotal += item_total
+                discount = int(user.get("coupon_percent", 0))
+                if discount:
+                    price = max(prod.get("BASE_PRICE", 0), (paise(price) * (100 - discount) + 50) // 100 / 100)
+                item_total = paise(price) * qty / 100
+                subtotal += paise(price) * qty
                 total_items += qty
                 enriched_items.append({
                     "id": prod["id"],
@@ -74,9 +93,9 @@ class CartManager:
             "items": enriched_items,
             "item_count": total_items,
             "currency": "INR",
-            "subtotal": round(subtotal, 2),
+            "subtotal": subtotal / 100, "total_paise": subtotal, "coupon": user.get("coupon"),
             "estimated_tax": 0.0,
-            "estimated_total": round(subtotal, 2)
+            "estimated_total": subtotal / 100
         }
 
     async def get_cart_async(self, user_id: str) -> Dict[str, Any]:
@@ -128,9 +147,9 @@ class CartManager:
             new_user = {
                 "user_id": user_id,
                 "name": "Guest User",
-                "email": f"{user_id}@example.com",
-                "shipping_address": "100 Tech Blvd, San Francisco, CA",
-                "auto_pay_enabled": True,
+                "email": "",
+                "shipping_address": "",
+                "auto_pay_enabled": False,
                 "cart": []
             }
             users.append(new_user)
@@ -262,6 +281,8 @@ class CartManager:
         for u in users:
             if u.get("user_id") == user_id:
                 u["cart"] = []
+                u.pop("coupon", None)
+                u.pop("coupon_percent", None)
                 break
         self._write_users(users)
         return {"success": True, "message": "Cart cleared."}

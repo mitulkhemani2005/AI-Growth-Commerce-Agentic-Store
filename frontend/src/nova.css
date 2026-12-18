@@ -15,3 +15,24 @@
 .activity-message-toggle{display:flex;align-items:center;gap:4px;font-size:8px;color:#748268;margin-left:auto}.activity-message-toggle input{width:11px;height:11px}.activity-toolbar .sync-time{margin-left:0}@media(max-width:700px){.activity-message-toggle{font-size:8px}.activity-toolbar select{max-width:150px}}
 
 .dashboard-2col{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:18px}@media(max-width:960px){.dashboard-2col{grid-template-columns:1fr}}
+
+.customer-login{display:flex;align-items:center;justify-content:center;flex-wrap:wrap;gap:14px;padding:16px;background:#eaf2e5}
+.customer-login input{background:white;padding:8px 12px;border:1px solid var(--border-subtle);border-radius:8px}
+.agent-actions{flex-wrap:wrap}
+@media(max-width:1150px){.site-header{gap:20px;padding-inline:20px}.main-nav{gap:16px}.site-header .connection-pill{display:none}}
+@media(max-width:630px){.site-header{gap:8px;justify-content:space-between;padding-inline:14px}.site-header .main-nav{gap:10px;margin:auto}.main-nav button{font-size:10px}.site-header .main-nav a{display:none}.site-header .brand{font-size:22px}.brand-symbol{font-size:24px;margin-right:3px}}
+@media(max-width:395px){.site-header{flex-wrap:wrap;height:auto;padding-block:10px}.site-header .main-nav{order:3;width:100%;justify-content:space-between}.site-header .main-nav button{font-size:12px}}
+
+.checkout-address,.demo-review{display:grid;gap:8px;font-size:.85rem;overflow-wrap:anywhere}
+.checkout-address input{border:1px solid #adb7bb;border-radius:8px;padding:10px;min-width:0;width:100%;font:inherit;color:#14232b;background:white}
+.demo-review{gap:16px;text-align:center}.demo-review strong{font-size:2.2rem}
+.demo-review button{justify-content:center}
+.nike-bag-panel .bag-footer-checkout{max-height:60dvh;overflow:auto}
+
+.queue-panel{padding:22px;margin:20px 0}.queue-panel h2{font-size:1.1rem;margin-bottom:6px}.queue-panel p{color:#57645e;font-size:.88rem}.queue-panel>div{display:flex;align-items:center;justify-content:space-between;gap:16px;padding-block:12px;border-top:1px solid #ddd;margin-top:12px}.queue-panel code{overflow-wrap:anywhere;font-size:.76rem}
+
+.order-line-items{display:grid;gap:.35rem;min-width:12rem;list-style:none;margin:0;padding:0}
+.order-line-items small{display:block;color:#526854;font-size:.72rem}
+.order-payment-refs{display:grid;gap:.4rem;margin:.45rem 0;color:#526854;font-size:.73rem}
+.order-payment-refs dt{font-weight:700}
+.order-payment-refs dd{margin:0;overflow-wrap:anywhere;max-width:24ch;font-family:monospace;color:var(--text-primary)}

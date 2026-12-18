@@ -227,7 +227,7 @@ const FIXED_SPAWN_POINTS: { x: number; y: number; room: string }[] = [
   { x: 940, y: 380, room: 'workspace' },    // 4. Order Manager
   { x: 850, y: 640, room: 'datacenter' },   // 5. Inventory Manager
   { x: 365, y: 620, room: 'meeting' },      // 6. Finance Manager
-  { x: 465, y: 620, room: 'meeting' },      // 7. Review Manager
+  { x: 465, y: 620, room: 'meeting' },      // 7. Review and Feedback
 ];
 
 function buildAgentSpawns() {
@@ -252,6 +252,10 @@ function buildAgentSpawns() {
 
 
 interface AgentCharacter {
+  _atShameCorner?: boolean;
+  _typingTimer?: Phaser.Time.TimerEvent;
+  _bounceTween?: Phaser.Tweens.Tween;
+  _wandering?: boolean;
   container: Phaser.GameObjects.Container;
   sprite: Phaser.GameObjects.Sprite;
   nameTag: Phaser.GameObjects.Text;
@@ -405,7 +409,7 @@ export class OfficeScene extends Phaser.Scene {
   // 房间名称标签
   // ============================================================
   private createRoomLabels() {
-    for (const [_key, room] of Object.entries(ROOMS)) {
+    for (const room of Object.values(ROOMS)) {
       // 解析 i18n key: "__room.xxx__" → t('room.xxx')
       const labelText = room.label.startsWith('__') && room.label.endsWith('__')
         ? t(room.label.slice(2, -2))
@@ -627,8 +631,8 @@ export class OfficeScene extends Phaser.Scene {
 
   private createAgents() {
     this.agentSpawns.forEach((spawn) => {
-      const pos = (spawn as any).fixedSpawn || ROOMS[spawn.homeRoom]?.spots?.[0] || { x: 600, y: 400 };
-      const homeDesk = (spawn as any).homeDesk || { x: pos.x, y: pos.y, room: spawn.homeRoom, facingDir: 'down' };
+      const pos = spawn.fixedSpawn || ROOMS[spawn.homeRoom]?.spots?.[0] || { x: 600, y: 400 };
+      const homeDesk = spawn.homeDesk || { x: pos.x, y: pos.y, room: spawn.homeRoom, facingDir: 'down' };
 
       const sprite = this.add.sprite(0, 0, spawn.spriteKey);
       sprite.play(`${spawn.spriteKey}-idle-${homeDesk.facingDir}`);
@@ -792,8 +796,8 @@ export class OfficeScene extends Phaser.Scene {
     } else {
       // idle — 停止工作动画，回到房间
       this.stopWorkingAnimation(agent);
-      if ((agent as any)._atShameCorner) {
-        (agent as any)._atShameCorner = false;
+      if (agent._atShameCorner) {
+        agent._atShameCorner = false;
         this.returnAgentHome(agent);
       }
     }
@@ -870,7 +874,7 @@ export class OfficeScene extends Phaser.Scene {
       agent.isMoving = true;
       this.moveAlongPathWithCallback(agent, [{ x: corner.x, y: corner.y }], 0, () => {
         agent.isMoving = false;
-        (agent as any)._atShameCorner = true;
+        agent._atShameCorner = true;
 
         // 面朝墙壁
         agent.sprite.play(`${agent.spriteKey}-idle-${corner.facingDir}`);
@@ -927,7 +931,7 @@ export class OfficeScene extends Phaser.Scene {
     agent.sprite.play(`${agent.spriteKey}-idle-up`);
 
     // 添加打字粒子效果（小方块从头顶飘出）
-    if ((agent as any)._typingTimer) return; // 已经在工作了
+    if (agent._typingTimer) return; // 已经在工作了
 
     const typingEmitter = () => {
       if (agent.isMoving) return;
@@ -954,15 +958,15 @@ export class OfficeScene extends Phaser.Scene {
 
     // 立即发射一次，然后每400ms发射
     typingEmitter();
-    (agent as any)._typingTimer = this.time.addEvent({
+    agent._typingTimer = this.time.addEvent({
       delay: 400,
       loop: true,
       callback: typingEmitter,
     });
 
     // Agent 轻微上下晃动（模拟敲键盘）
-    if (!(agent as any)._bounceTween) {
-      (agent as any)._bounceTween = this.tweens.add({
+    if (!agent._bounceTween) {
+      agent._bounceTween = this.tweens.add({
         targets: agent.sprite,
         y: -2,
         duration: 300,
@@ -975,15 +979,15 @@ export class OfficeScene extends Phaser.Scene {
 
   private stopWorkingAnimation(agent: AgentCharacter) {
     // 停止打字粒子
-    if ((agent as any)._typingTimer) {
-      (agent as any)._typingTimer.destroy();
-      (agent as any)._typingTimer = undefined;
+    if (agent._typingTimer) {
+      agent._typingTimer.destroy();
+      agent._typingTimer = undefined;
     }
 
     // 停止晃动
-    if ((agent as any)._bounceTween) {
-      (agent as any)._bounceTween.stop();
-      (agent as any)._bounceTween = undefined;
+    if (agent._bounceTween) {
+      agent._bounceTween.stop();
+      agent._bounceTween = undefined;
       agent.sprite.y = 0;
     }
 
@@ -999,8 +1003,8 @@ export class OfficeScene extends Phaser.Scene {
   private idleWander() {
     this.agents.forEach((agent) => {
       if (agent.isMoving) return;
-      if ((agent as any)._typingTimer) return; // 工作中不走动
-      if ((agent as any)._wandering) return;   // 已在串门中
+      if (agent._typingTimer) return; // 工作中不走动
+      if (agent._wandering) return;   // 已在串门中
 
       // 45% 概率触发走动
       if (Math.random() > 0.45) return;
@@ -1054,15 +1058,15 @@ export class OfficeScene extends Phaser.Scene {
   /** 去公共休闲点串门 — 走到 POI → 执行行为动画 → 回到自己房间 */
   private wanderToPOI(agent: AgentCharacter) {
     const poi = POIS[Math.floor(Math.random() * POIS.length)];
-    (agent as any)._wandering = true;
+    agent._wandering = true;
 
     // 用走廊网络走到 POI
     const exitNode = ROOM_CORRIDOR[agent.currentRoom];
-    if (!exitNode) { (agent as any)._wandering = false; return; }
+    if (!exitNode) { agent._wandering = false; return; }
 
     // 构建路径：当前位置 → 房间出口 → 走廊 → POI走廊 → POI
     const corridorPath = this.findCorridorPath(exitNode, poi.nearestCorridor);
-    if (!corridorPath) { (agent as any)._wandering = false; return; }
+    if (!corridorPath) { agent._wandering = false; return; }
 
     const room = ROOMS[agent.currentRoom];
     const fullPath = [
@@ -1157,7 +1161,7 @@ export class OfficeScene extends Phaser.Scene {
   /** Agent 回到自己的房间 */
   private returnAgentHome(agent: AgentCharacter) {
     const homeRoom = ROOMS[agent.homeRoom];
-    if (!homeRoom) { (agent as any)._wandering = false; return; }
+    if (!homeRoom) { agent._wandering = false; return; }
 
     // 找回家路径
     const currentNearestCorridor = this.findNearestCorridorNode(agent.container.x, agent.container.y);
@@ -1179,7 +1183,7 @@ export class OfficeScene extends Phaser.Scene {
       agent.isMoving = false;
       agent.currentRoom = agent.homeRoom;
       agent.sprite.play(`${agent.spriteKey}-idle-down`);
-      (agent as any)._wandering = false;
+      agent._wandering = false;
     });
   }
 
@@ -1347,7 +1351,7 @@ export class OfficeScene extends Phaser.Scene {
     EventBus.off('chat:boardroom-meeting', this.onBoardroomMeeting, this);
   }
 
-  update(_time: number, _delta: number) {
+  update() {
     // WebSocket / event driven updates
   }
 }

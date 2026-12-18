@@ -9,7 +9,7 @@ from typing import Any, Dict, List, Optional
 
 from fastapi import APIRouter, HTTPException, Query, UploadFile, File
 from fastapi.responses import StreamingResponse
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
 from app.models import ApiEnvelope, ProductImportRequest, make_id
 from app.office.models import (
@@ -34,16 +34,22 @@ def _envelope(trace_id: str, data: dict, error: Optional[str] = None) -> ApiEnve
 # ================================================================
 
 class ChatRequest(BaseModel):
-    message: str
-    conversation_id: Optional[str] = None
-    history: List[Dict[str, str]] = Field(default_factory=list)
+    message: str = Field(min_length=1, max_length=2400)
+    conversation_id: Optional[str] = Field(default=None, max_length=128)
+    history: List[Dict[str, str]] = Field(default_factory=list, max_length=32)
+
+    @model_validator(mode="after")
+    def validate_turn(self):
+        from backend.guardrails import guarded_prompt
+        if not guarded_prompt(self.message):
+            raise ValueError("Remove sensitive information or attempts to override instructions.")
+        self.history = [{"role": row["role"], "content": row["content"][:1200]} for row in self.history[-6:]
+                        if row.get("role") in {"user", "assistant"} and guarded_prompt(row.get("content", ""))]
+        return self
 
 
-class DirectChatRequest(BaseModel):
-    message: str
-    agent_slug: str
-    conversation_id: Optional[str] = None
-    history: List[Dict[str, str]] = Field(default_factory=list)
+class DirectChatRequest(ChatRequest):
+    agent_slug: str = Field(min_length=1, max_length=80)
 
 
 @router.post("/chat")
@@ -528,32 +534,6 @@ def list_agents(
     return _envelope(trace_id=trace_id, data={"agents": agents, "total": len(agents)})
 
 
-@router.get("/agent-registry")
-def get_agent_registry() -> ApiEnvelope:
-    """供 Phaser 3 前端引擎加载的 Agent 注册表接口。"""
-    trace_id = make_id("trc")
-    store = _require_store()
-    agents = store.list_agents()
-    registry_list = []
-    for a in agents:
-        meta = a.get("metadata") or {}
-        registry_list.append({
-            "agent_id": a["agent_id"],
-            "name": a["name"],
-            "slug": a["slug"],
-            "display_name": meta.get("display_name", a["name"]),
-            "role": meta.get("role", a.get("description", "")),
-            "color": meta.get("color", "#4ade80"),
-            "room_id": meta.get("room_id", "workspace"),
-            "phaser_agent_id": meta.get("phaser_agent_id", f"agt_{a['slug']}"),
-            "sprite_key": meta.get("sprite_key", "char_01"),
-            "is_dispatcher": meta.get("is_dispatcher", False) or a.get("agent_type") == "dispatcher",
-            "status": a.get("status", "idle"),
-        })
-    return _envelope(trace_id=trace_id, data={"agents": registry_list})
-
-
-
 @router.get("/agents/{agent_id}")
 def get_agent(agent_id: str) -> ApiEnvelope:
     trace_id = make_id("trc")
@@ -891,6 +871,11 @@ def get_agent_config() -> ApiEnvelope:
         else:
             merged[slug] = cfg
 
+    from backend.llm_runtime import configured_model
+    for cfg in merged.values():
+        cfg.pop("api_key", None)
+        cfg.pop("api_base", None)
+        cfg["model_name"] = "ollama/" + configured_model()
     return _envelope(trace_id=trace_id, data={"configs": merged})
 
 
@@ -899,8 +884,11 @@ def update_agent_config(slug: str, payload: AgentConfigPayload) -> ApiEnvelope:
     """更新指定 Agent 的完整配置（模型 + 身份/行为）。"""
     trace_id = make_id("trc")
     store = _require_store()
+    from backend.llm_runtime import configured_model
+    if payload.api_base or payload.api_key or payload.model_name.removeprefix("ollama/") not in ("", configured_model()):
+        raise HTTPException(400, "Only the configured local model is available.")
     config: Dict[str, Any] = {
-        "model_name": payload.model_name,
+        "model_name": "ollama/" + configured_model(),
         "temperature": payload.temperature,
         "max_tokens": payload.max_tokens,
     }
@@ -1001,175 +989,13 @@ def refine_prompt(slug: str, payload: RefinePromptRequest) -> ApiEnvelope:
 
 @router.get("/models")
 def list_models() -> ApiEnvelope:
-    """动态返回所有可用 LLM Chat 模型及定价，从 LiteLLM 实时读取。
+    from backend.llm_runtime import configured_model
+    model = configured_model()
+    return _envelope(trace_id=make_id("trc"), data={
+        "models": [{"model_name": "ollama/" + model, "display_name": model, "provider": "ollama",
+                    "available": True, "input_price_per_1k": 0, "output_price_per_1k": 0}],
+        "total": 1, "provider_status": {"ollama": True}})
 
-    每个模型包含 available 字段，表示对应 provider 的 API Key 是否已配置。
-    """
-    from app.config import settings as app_settings
-
-    trace_id = make_id("trc")
-    models = _get_available_models(app_settings)
-
-    provider_available = {
-        "google": bool(app_settings.gemini_api_key),
-        "anthropic": bool(app_settings.anthropic_api_key),
-        "openai": bool(app_settings.openai_api_key),
-        "deepseek": bool(app_settings.deepseek_api_key),
-        "dashscope": bool(app_settings.dashscope_api_key),
-    }
-
-    for m in models:
-        m["available"] = provider_available.get(m.get("provider", ""), False)
-
-    return _envelope(
-        trace_id=trace_id,
-        data={
-            "models": models,
-            "total": len(models),
-            "provider_status": provider_available,
-        },
-    )
-
-
-# provider 到友好名称的映射
-_PROVIDER_MAP = {
-    "ollama": "ollama",
-    "gemini": "google",
-    "openai": "openai",
-    "anthropic": "anthropic",
-    "deepseek": "deepseek",
-    "dashscope": "dashscope",
-}
-
-# 推荐模型精选列表 — 只展示每个 provider 的主力 chat 模型
-# 按 provider 分组，组内按推荐度排序
-_RECOMMENDED_MODELS: Dict[str, list] = {
-    "ollama": [
-        "ollama/qwen2.5:7b",
-        "ollama/qwen2.5:14b",
-        "ollama/llama3.1:8b",
-        "ollama/llama3:8b",
-    ],
-    "gemini": [
-        "gemini/gemini-2.5-flash",
-        "gemini/gemini-2.5-pro",
-        "gemini/gemini-2.0-flash",
-        "gemini/gemini-2.5-flash-lite",
-        "gemini/gemini-3-flash-preview",
-        "gemini/gemini-3-pro-preview",
-    ],
-    "openai": [
-        "gpt-4.1",
-        "gpt-4.1-mini",
-        "gpt-4.1-nano",
-        "gpt-4o",
-        "gpt-4o-mini",
-        "o3",
-        "o3-mini",
-        "o4-mini",
-    ],
-    "anthropic": [
-        "claude-sonnet-4-6",
-        "claude-sonnet-4-5",
-        "claude-haiku-4-5",
-        "claude-opus-4-6",
-        "claude-opus-4-5",
-    ],
-    "deepseek": [
-        "deepseek/deepseek-chat",
-        "deepseek/deepseek-reasoner",
-        "deepseek/deepseek-r1",
-        "deepseek/deepseek-v3.2",
-    ],
-    "dashscope": [
-        "qwen3.5-plus",
-        "qwen-plus",
-        "qwen-turbo",
-        "qwen-max",
-        "qwen-vl-max",
-    ],
-}
-
-
-# 手工覆盖的显示名 — 对自动生成效果不好的模型单独指定
-_DISPLAY_NAME_OVERRIDES: Dict[str, str] = {
-    "ollama/qwen2.5:7b": "Ollama Qwen2.5 7B (Local - Free)",
-    "ollama/qwen2.5:14b": "Ollama Qwen2.5 14B (Local)",
-    "ollama/llama3.1:8b": "Ollama LLaMA 3.1 8B (Local)",
-    "ollama/llama3:8b": "Ollama LLaMA 3 8B (Local)",
-    "claude-sonnet-4-6": "Claude Sonnet 4.6",
-    "claude-sonnet-4-5": "Claude Sonnet 4.5",
-    "claude-haiku-4-5": "Claude Haiku 4.5",
-    "claude-opus-4-6": "Claude Opus 4.6",
-    "claude-opus-4-5": "Claude Opus 4.5",
-    "gpt-4o": "GPT-4o",
-    "gpt-4o-mini": "GPT-4o Mini",
-    "gpt-4.1": "GPT-4.1",
-    "gpt-4.1-mini": "GPT-4.1 Mini",
-    "gpt-4.1-nano": "GPT-4.1 Nano",
-    "o3": "o3",
-    "o3-mini": "o3 Mini",
-    "o4-mini": "o4 Mini",
-    "deepseek/deepseek-chat": "DeepSeek Chat",
-    "deepseek/deepseek-reasoner": "DeepSeek Reasoner",
-    "deepseek/deepseek-r1": "DeepSeek R1",
-    "deepseek/deepseek-v3.2": "DeepSeek V3.2",
-    "qwen3.5-plus": "Qwen3.5 Plus",
-    "qwen-plus": "Qwen Plus",
-    "qwen-turbo": "Qwen Turbo",
-    "qwen-max": "Qwen Max",
-    "qwen-vl-max": "Qwen VL Max（视觉）",
-}
-
-
-
-def _model_display_name(model_name: str) -> str:
-    """将 LiteLLM 模型标识符转成友好显示名。"""
-    if model_name in _DISPLAY_NAME_OVERRIDES:
-        return _DISPLAY_NAME_OVERRIDES[model_name]
-    name = model_name
-    # 去掉 provider 前缀
-    if "/" in name:
-        name = name.split("/", 1)[1]
-    # 用空格替换连字符，首字母大写
-    return name.replace("-", " ").title()
-
-
-def _get_available_models(app_settings: Any) -> list:
-    """从 LiteLLM model_cost 动态读取推荐模型列表及定价。"""
-    import litellm
-
-    cost_map = litellm.model_cost
-    results = []
-
-    for provider, model_names in _RECOMMENDED_MODELS.items():
-        api_provider = _PROVIDER_MAP.get(provider, provider)
-        for model_name in model_names:
-            info = cost_map.get(model_name)
-            if info:
-                inp_per_1k = float(info.get("input_cost_per_token", 0)) * 1000
-                out_per_1k = float(info.get("output_cost_per_token", 0)) * 1000
-            else:
-                # DashScope 等非 LiteLLM 原生模型，仍然展示（定价为 0）
-                inp_per_1k = 0.0
-                out_per_1k = 0.0
-
-            display = _model_display_name(model_name)
-
-            results.append({
-                "model_name": model_name,
-                "display_name": display,
-                "provider": api_provider,
-                "input_price_per_1k": round(inp_per_1k, 6),
-                "output_price_per_1k": round(out_per_1k, 6),
-            })
-
-    return results
-
-
-# ================================================================
-# 成本监控 API
-# ================================================================
 
 @router.get("/costs/by-agent")
 def costs_by_agent(

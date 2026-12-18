@@ -86,7 +86,7 @@ export const en: Record<string, string> = {
   'room.datacenter': 'Inventory & Warehouse Logistics',
 
   // ========== Built-in Agents ==========
-  'builtin.ceo': 'CEO Agent',
+  'builtin.ceo': 'CEO',
   'builtin.ceo.role': 'Fleet Commander & Store Strategist',
   'builtin.price_manager': 'Price Manager',
   'builtin.price_manager.role': 'Head of Dynamic Pricing & Margins',
@@ -98,7 +98,7 @@ export const en: Record<string, string> = {
   'builtin.finance_manager.role': 'Chief Financial Officer & Refunds',
   'builtin.dispatcher': 'Dispatcher Agent',
   'builtin.dispatcher.role': 'Express Fulfillment & Intent Router',
-  'builtin.review_manager': 'Review Manager',
+  'builtin.review_manager': 'Review and Feedback',
   'builtin.review_manager.role': 'Customer Sentiment & Reviews Lead',
 
 

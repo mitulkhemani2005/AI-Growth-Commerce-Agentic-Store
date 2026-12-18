@@ -6,17 +6,26 @@ import json
 import os
 import time
 import hmac
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Optional, List, Dict, Any
-from fastapi import FastAPI, HTTPException, Request
+from uuid import UUID
+from fastapi import FastAPI, Header, HTTPException, Request, Response
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.staticfiles import StaticFiles
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict
-from backend.config import AI_ENABLED, BACKGROUND_AGENTS_ENABLED, PAYMENT_MODE
+from backend.config import AI_ENABLED, BACKGROUND_AGENTS_ENABLED, PAYMENT_MODE, RAZORPAY_TEST
 from backend.transactions import serialized
+from backend import access, database, ap2_checkout
+from backend.guardrails import public_order
+from backend import chat_sessions
+from backend.async_store import AsyncJSONStore
+from backend.config import data_file
+from backend.reservations import active, holds
+from backend.operations import router as operations_router, consume, fleet_status, external, controls, sync_controls, delivery_lock
+from backend.settlement import router as settlement_router, refunds
 
-from backend.inventory_manager import inventory_manager
+from backend.inventory_manager import inventory_manager, restock_policy
 from backend.cart_manager import cart_manager
 from backend.order_manager import order_manager
 from backend.agent import commerce_agent
@@ -53,6 +62,10 @@ campaign_orchestrator = CampaignOrchestrator(
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Validate every mounted route before reporting a healthy startup.
+    access.check_config()
+    await asyncio.to_thread(database.import_snapshots)
+    await chat_sessions.remove_legacy_customer_history()
+    await asyncio.to_thread(sync_controls)
     app.openapi()
     app.state.manual_tasks = set()
     app.state.ai_ready = False
@@ -62,11 +75,14 @@ async def lifespan(app: FastAPI):
     app.state.runtime_error = None
     if AI_ENABLED and not app.state.ai_ready:
         app.state.runtime_error = f"Configured model {configured_model()} is not fully GPU-resident. Agent inference is blocked."
-    if BACKGROUND_AGENTS_ENABLED and (not AI_ENABLED or app.state.ai_ready):
+    if not external() and BACKGROUND_AGENTS_ENABLED:
         background_worker.start()
-    elif app.state.runtime_error:
+    if app.state.runtime_error:
         from backend.admin_agents import log_agent_action
         log_agent_action("Nova Runtime", "GPU readiness blocked", app.state.runtime_error)
+    if database.ENABLED and not external():
+        app.state.manual_tasks.add(asyncio.create_task(consume()))
+    app.state.manual_tasks.add(asyncio.create_task(chat_sessions.expire_idle_customer_sessions()))
     try:
         yield
     finally:
@@ -75,7 +91,7 @@ async def lifespan(app: FastAPI):
             task.cancel()
         await asyncio.gather(*app.state.manual_tasks, return_exceptions=True)
         if background_worker._task:
-            await asyncio.gather(background_worker._task, return_exceptions=True)
+            await asyncio.gather(background_worker._task, *background_worker._cycles.values(), return_exceptions=True)
         if AI_ENABLED:
             await asyncio.to_thread(unload_model_from_vram, configured_model())
 
@@ -92,35 +108,25 @@ app.add_middleware(
 )
 
 
-@app.middleware("http")
-async def protect_owner_actions(request: Request, call_next):
-    owner_path = request.url.path.startswith("/api/admin") or request.url.path in {
-        "/api/payment/credentials", "/api/settings", "/api/simulation/failure-test"
-    }
-    token = os.getenv("NOVA_ADMIN_TOKEN", "")
-    if owner_path and token and request.method != "OPTIONS":
-        supplied = request.headers.get("Authorization", "")
-        if not hmac.compare_digest(supplied.encode(), f"Bearer {token}".encode()):
-            return JSONResponse({"detail": "Owner access requires a valid Nova admin token."}, status_code=401)
-    response = await call_next(request)
-    response.headers["X-Content-Type-Options"] = "nosniff"
-    response.headers["Referrer-Policy"] = "same-origin"
-    return response
+app.middleware("http")(access.protect)
+app.include_router(operations_router)
+app.include_router(settlement_router)
 
 
 @app.get("/api/health")
 def health():
     gpu = gpu_status() if AI_ENABLED else {"model": configured_model(), "gpu_resident": False, "processor": "Disabled"}
     return {"status": "ok" if not AI_ENABLED or gpu["gpu_resident"] else "degraded", "name": "Nova",
-            "payment_mode": PAYMENT_MODE, "ai_enabled": AI_ENABLED, "ai_ready": gpu["gpu_resident"],
+            "payment_mode": PAYMENT_MODE, "razorpay_test": RAZORPAY_TEST, "access_mode": "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": gpu["gpu_resident"],
             "background_agents_enabled": background_worker._running, "gpu": gpu,
+            "store_reset_available": access.store_reset_available(),
             "runtime_error": getattr(app.state, "runtime_error", None),
             "frontend_url": os.getenv("FRONTEND_URL", "http://127.0.0.1:5173")}
 
 
 @app.get("/api/admin/runtime")
 def runtime_status():
-    return {**health(), "fleet": background_worker.get_status()}
+    return {**health(), "fleet": fleet_status()}
 
 
 @app.post("/api/admin/runtime/retry")
@@ -131,7 +137,7 @@ async def retry_runtime():
     app.state.ai_ready = ready
     os.environ["AI_RUNTIME_AVAILABLE"] = str(ready).lower()
     app.state.runtime_error = None if ready else "GPU readiness failed. Check the configured local model and available VRAM."
-    if ready and BACKGROUND_AGENTS_ENABLED:
+    if ready and BACKGROUND_AGENTS_ENABLED and not external():
         background_worker.start()
     return {"success": ready, **health()}
 
@@ -167,8 +173,8 @@ class RequestModel(BaseModel):
 
 class ChatRequest(RequestModel):
     user_id: str = "user_alex"
-    prompt: str = Field(min_length=1, max_length=10000)
-    conversation_history: Optional[List[Dict[str, str]]] = None
+    prompt: str = Field(min_length=1, max_length=2400)
+    conversation_history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=10)
 
 class AddToCartRequest(RequestModel):
     user_id: str = "user_alex"
@@ -186,7 +192,32 @@ class CheckoutRequest(RequestModel):
     shipping_address: Optional[str] = None
     payment_method: str = "Razorpay Gateway (Online)"
 
+class ReviewRequest(RequestModel):
+    user_id: str
+    shipping_address: str = Field(min_length=8, max_length=500)
+    public_key: dict[str, str]
+
+
+@app.post("/api/payment/ap2/quote")
+def ap2_quote(req: ReviewRequest):
+    cart = cart_manager.get_cart(req.user_id)
+    if not cart["items"] or not 0 < cart["total_paise"] <= 2500000:
+        raise HTTPException(422, "Review a nonempty bag within the AP2 limit.")
+    return ap2_checkout.challenge(payment_manager.key_secret, req.user_id, cart, req.shipping_address, req.public_key)
+
+
+class ReviewedItem(RequestModel):
+    id: str
+    quantity: int = Field(strict=True, gt=0)
+    unit_paise: int = Field(strict=True, gt=0)
+
+
 class RazorpayCreateOrderRequest(RequestModel):
+    ap2: bool = Field(default=False, strict=True)
+    mandates: Optional[ap2_checkout.Proof] = None
+    reviewed_items: list[ReviewedItem] = Field(default_factory=list, max_length=200)
+    reviewed_total_paise: Optional[int] = Field(default=None, strict=True, gt=0)
+    shipping_address: str = Field(default="", max_length=500)
     user_id: str = "user_alex"
     currency: str = "INR"
 
@@ -230,9 +261,12 @@ class SettingsRequest(RequestModel):
 # API Endpoints
 
 @app.get("/api/user")
-def get_user_profile(user_id: str = "user_alex"):
+def get_user_profile(request: Request, user_id: str = "user_alex"):
+    user_id = request.state.user_id or user_id
     user = cart_manager.get_user(user_id)
     if not user:
+        if request.state.user_id:
+            return {"user_id": user_id, "name": user_id, "email": "", "shipping_address": "", "auto_pay_enabled": False}
         # Return default fallback
         return {
             "user_id": user_id,
@@ -241,7 +275,7 @@ def get_user_profile(user_id: str = "user_alex"):
             "shipping_address": "742 Evergreen Terrace, San Francisco, CA 94107",
             "auto_pay_enabled": True
         }
-    return user
+    return {key: user.get(key) for key in ("user_id", "name", "shipping_address", "email", "auto_pay_enabled")}
 
 @app.get("/api/inventory")
 def get_inventory(
@@ -260,15 +294,28 @@ def get_inventory(
     )
     return {
         "count": len(products),
-        "products": products
+        "products": [public_product(row) for row in products]
     }
+
+
+def public_product(row):
+    return {key: value for key, value in row.items() if key in {
+        "id", "PRODUCT_NAME", "PRODUCT_TYPE", "PRODUCT_SIZE", "DESCRIPTION", "IMAGE",
+        "PRICE", "STOCK_REMAINING", "AI_REVIEW_SUMMARY", "AI_SUMMARY", "RATING", "AVERAGE_RATING",
+        "TAGS", "REVIEWS_COUNT", "SIZES", "BRAND", "SPECS", "FEATURES", "COLOR", "DISCOUNT"}}
+
+
+@app.get("/api/admin/inventory")
+def owner_inventory():
+    return {"products": inventory_manager.get_all_products(), "restock_policy": restock_policy.get()}
+
 
 @app.get("/api/inventory/{product_id}")
 def get_product(product_id: str):
     product = inventory_manager.get_product_by_id(product_id)
     if not product:
         raise HTTPException(status_code=404, detail="Product not found")
-    return product
+    return public_product(product)
 
 @app.get("/api/cart")
 def get_cart(user_id: str = "user_alex"):
@@ -304,6 +351,7 @@ def clear_cart(user_id: str = "user_alex"):
     return result
 
 @app.post("/api/checkout")
+@serialized
 def checkout(req: CheckoutRequest):
     if PAYMENT_MODE != "demo":
         raise HTTPException(status_code=400, detail="Complete verified Razorpay checkout first.")
@@ -333,41 +381,97 @@ def get_payment_config():
     return {
         "key_id": payment_manager.get_public_key_id(),
         "gateway": "Razorpay" if PAYMENT_MODE == "razorpay" else "Nova Demo",
-        "mode": PAYMENT_MODE
+        "mode": PAYMENT_MODE, "test_mode": RAZORPAY_TEST, "ap2_limit_paise": 2500000
     }
 
 @app.post("/api/payment/create-order")
-def create_razorpay_order(req: RazorpayCreateOrderRequest):
-    """
-    Creates a Razorpay Order based on the current cart total.
-    """
+@serialized
+def create_razorpay_order(req: RazorpayCreateOrderRequest, request: Request):
+    return create_order_from_review(req, request.headers.get("Idempotency-Key"))
+
+
+@serialized
+def create_order_from_review(req: RazorpayCreateOrderRequest, key: str | None = None):
+    """Create a gateway order from a signed and reviewed checkout."""
+    if background_worker.resetting:
+        raise HTTPException(409, "Store reset is in progress.")
     cart = cart_manager.get_cart(req.user_id)
     if not cart.get("items"):
         raise HTTPException(status_code=400, detail="Cannot create payment order: Cart is empty.")
 
+    import uuid
     total_amount = cart.get("estimated_total", 0.0)
-    receipt_id = f"rcpt_{req.user_id}_{int(os.times().elapsed)}"
+    if req.ap2:
+        actual = [(p["id"], p["quantity"], database.paise(p["PRICE"])) for p in cart["items"]]
+        if [(p.id, p.quantity, p.unit_paise) for p in req.reviewed_items] != actual or req.reviewed_total_paise != cart["total_paise"]:
+            raise HTTPException(409, "The bag changed. Review the current items and total before approving.")
+        if cart["total_paise"] > 2500000:
+            raise HTTPException(422, "AP2 is limited to ₹25,000. Choose standard checkout.")
+    if (access.secured() or req.ap2 or RAZORPAY_TEST) and len(req.shipping_address) < 8:
+        raise HTTPException(422, "Enter a delivery address before checkout.")
+    # Groups keep order references distinct from phone or card numbers in chat.
+    identity_hex = uuid.uuid4().hex.upper()
+    receipt_id = "ORD-" + "X".join(identity_hex[offset:offset+8] for offset in range(0, 32, 8))
+    keys = AsyncJSONStore(data_file("checkout_keys.json"), dict)
+    digest = payment_manager.generate_acp_cart_token(cart)["cart_digest"]
+    proof = req.mandates.model_dump() if req.mandates else None
+    transaction_id = None
+    if req.ap2 and PAYMENT_MODE == "razorpay":
+        if not proof:
+            raise HTTPException(422, "Approve both AP2 mandates before opening Razorpay.")
+        transaction_id = ap2_checkout.verify(payment_manager.key_secret, req.user_id, cart, req.shipping_address, proof)
+    if key:
+        if not 8 <= len(key) <= 128:
+            raise HTTPException(400, "Invalid idempotency key.")
+        identity = json.dumps([req.user_id, key])
+        previous = keys.get().get(identity)
+        if previous:
+            if previous["digest"] != digest or previous.get("address", "") != req.shipping_address or previous.get("ap2",False) != req.ap2:
+                raise HTTPException(409, "This checkout key belongs to a different bag.")
+            return previous["response"]
     
+    if PAYMENT_MODE == "razorpay":
+        from backend.reservations import active
+        if transaction_id and any(row.get("transaction_id") == transaction_id for row in payment_manager._intents.get().values()):
+            raise HTTPException(409, "Approval already used. Resume the existing checkout from your bag.")
+        if any(h["owner"] == req.user_id and ref.startswith("order_") for ref, h in active().items()):
+            raise HTTPException(409, "An existing checkout is pending. Check its status before paying again.")
     order_data = payment_manager.create_order(
         amount_in_usd_or_inr=total_amount,
         receipt_id=receipt_id,
-        currency=req.currency
+        currency=req.currency, **({"ap2_transaction": transaction_id} if transaction_id else {})
     )
     if not order_data.get("success"):
         raise HTTPException(status_code=502, detail=order_data.get("error", "Payment initialization failed."))
-    payment_manager.bind_checkout(order_data, req.user_id, cart)
+    if order_data.get("amount") != cart["total_paise"] or order_data.get("currency") != "INR":
+        raise HTTPException(502, "Gateway returned a different quote.")
+    if PAYMENT_MODE == "razorpay":
+        order_data["merchant_order_id"] = receipt_id
+    hold = payment_manager.bind_checkout(order_data, req.user_id, cart, req.shipping_address, ap2=req.ap2, mandates=proof if transaction_id else None)
+    if not hold["success"]:
+        raise HTTPException(409, hold["error"])
+    order_data["expires_at"] = hold["expires_at"]
     order_data["cart"] = cart
+    order_data["ap2"] = req.ap2
+    if key:
+        keys.mutate(lambda rows: {**rows, identity: {"digest": digest, "address": req.shipping_address, "response": order_data, "ap2": req.ap2}})
     return order_data
 
 @app.post("/api/payment/verify")
 @serialized
 def verify_razorpay_payment(req: RazorpayVerifyPaymentRequest):
+    result = settle(req)
+    return {**result, "order": public_order(result["order"])}
+
+
+@serialized
+def settle(req: RazorpayVerifyPaymentRequest, *, provider_event=False):
     """
     Verifies Razorpay HMAC signature, deducts stock, and records the confirmed order.
     """
     validation = payment_manager.validate_checkout(
         req.user_id, req.razorpay_order_id, req.razorpay_payment_id, req.razorpay_signature,
-        cart_manager.get_cart(req.user_id))
+        cart_manager.get_cart(req.user_id), provider_event=provider_event)
     if not validation["success"]:
         raise HTTPException(status_code=400, detail=validation["error"])
     if validation.get("result"):
@@ -376,12 +480,19 @@ def verify_razorpay_payment(req: RazorpayVerifyPaymentRequest):
     # Payment is authentic! Confirm order & deduct stock
     order_result = order_manager.create_order_from_cart(
         user_id=req.user_id,
-        shipping_address=req.shipping_address,
-        payment_method="Razorpay Gateway (Online)",
+        shipping_address=validation.get("shipping_address") or req.shipping_address,
+        payment_method=("AP2 · " if validation.get("approval") else "") + (
+            "Demo checkout" if PAYMENT_MODE == "demo" else "Razorpay test" if RAZORPAY_TEST else "Razorpay Gateway (Online)"),
+        quote=validation.get("quote"), clear_current=validation.get("clear_current", True),
+        order_id=validation.get("merchant_order_id"),
         payment_details={
             "razorpay_order_id": req.razorpay_order_id,
             "razorpay_payment_id": req.razorpay_payment_id,
+            "razorpay_receipt": validation.get("merchant_order_id"),
             "is_demo": PAYMENT_MODE == "demo",
+            "test_mode": RAZORPAY_TEST,
+            "ap2_approval": validation.get("approval"),
+            "ap2_transaction_id": validation.get("transaction_id"),
             "verified": True
         }
     )
@@ -402,112 +513,40 @@ def verify_razorpay_payment(req: RazorpayVerifyPaymentRequest):
         from backend.events import emit_store_event, EventType
         emit_store_event(
             event_type=EventType.PAYMENT_RECEIVED,
-            source_agent="Finance Manager Agent",
+            source_agent="Finance Manager",
             payload={
                 "order_id": order.get("order_id"),
                 "payment_id": req.razorpay_payment_id,
                 "amount": order.get("total", 0.0),
-                "payment_method": "Razorpay Gateway (Online)"
+                "payment_method": order["payment_method"]
             }
         )
     except Exception as e:
         print(f"[Payment Event Error]: {e}", flush=True)
-
-    # AP2 Protocol: Save payment token for future autonomous agent payments
-    if PAYMENT_MODE == "demo":
-        payment_manager.save_ap2_token_from_payment(
-            user_id=req.user_id, razorpay_payment_id=req.razorpay_payment_id,
-            razorpay_order_id=req.razorpay_order_id,
-            card_details=cart_manager.get_customer_payment_details(req.user_id) or {})
 
     result = {
         "success": True,
         "message": f"Payment {req.razorpay_payment_id} verified successfully.",
         "order": order_result.get("order"),
         "razorpay_payment_id": req.razorpay_payment_id,
-        "ap2_token_saved": PAYMENT_MODE == "demo"
+        "ap2_token_saved": False
     }
     payment_manager.complete_checkout(req.razorpay_order_id, req.razorpay_payment_id, result)
     return result
 
-@app.post("/api/payment/credentials")
-def update_razorpay_credentials(req: RazorpayCredentialsRequest):
-    """Update Razorpay Key ID and Secret dynamically."""
-    res = payment_manager.update_credentials(req.key_id, req.key_secret)
-    return res
-
-@app.post("/api/payment/card-checkout")
-def card_checkout_razorpay(req: CardPaymentRequest):
-    """
-    Validates customer card, saves to profile, creates Razorpay Order & Payment, confirms order.
-    """
-    result = payment_manager.process_razorpay_card_payment(
-        user_id=req.user_id,
-        card_number=req.card_number,
-        expiry_date=req.expiry_date,
-        cvv=req.cvv,
-        cardholder_name=req.cardholder_name,
-        shipping_address=req.shipping_address,
-        currency=req.currency
-    )
-    if not result.get("success"):
-        raise HTTPException(status_code=400, detail=result.get("error", "Card payment failed"))
-    
-    # Deposit to treasury
-    order = result.get("order", {})
-    if order:
-        treasury_manager.deposit_sales(
-            amount=order.get("total", 0.0),
-            order_id=order.get("order_id", ""),
-            items_summary=f"{len(order.get('items', []))} items",
-            customer=req.cardholder_name
-        )
-    return result
-
-@app.get("/api/customer/payment-details")
-def get_customer_payment_details(user_id: str = "user_alex"):
-    """Returns saved customer payment card details if available."""
-    details = cart_manager.get_customer_payment_details(user_id)
-    return {
-        "has_saved_card": details is not None,
-        "payment_details": details
-    }
-
-@app.post("/api/customer/payment-details")
-def save_customer_payment_details(req: SaveCustomerCardRequest):
-    """Validates and saves customer payment card details."""
-    val = payment_manager.validate_card_details(
-        card_number=req.card_number,
-        expiry_date=req.expiry_date,
-        cvv=req.cvv,
-        cardholder_name=req.cardholder_name
-    )
-    if not val["valid"]:
-        raise HTTPException(status_code=400, detail=val.get("error", "Invalid card details"))
-    
-    saved = cart_manager.save_customer_payment_details(req.user_id, {
-        "card_holder_name": val["card_holder_name"],
-        "card_number_masked": val["card_number_masked"],
-        "card_last4": val["card_last4"],
-        "card_network": val["card_network"],
-        "expiry_date": val["expiry_date"]
-    })
-    return saved
-
 @app.get("/api/orders")
-def get_orders(user_id: Optional[str] = None):
-    """
-    Returns orders list. If user_id is None or 'ALL', returns all store orders.
-    Otherwise returns orders for the specified user.
-    """
-    if not user_id or user_id.upper() == "ALL":
-        orders = order_manager.get_all_orders()
+def get_orders(request: Request, user_id: Optional[str] = None, limit: int = 50, offset: int = 0):
+    user = request.state.user_id or user_id or "user_alex"
+    if user.upper() == "ALL":
+        raise HTTPException(403, "Use the authenticated owner endpoint.")
+    offset, limit = max(0, offset), max(1, min(limit, 100))
+    if database.ENABLED:
+        count, rows = database.orders_page(user, offset, limit)
     else:
-        orders = order_manager.get_orders_by_user(user_id)
-    return {
-        "count": len(orders),
-        "orders": orders
-    }
+        rows = order_manager.get_orders_by_user(user)
+        count, rows = len(rows), rows[offset:offset + limit]
+    return {"count": count, "orders": [public_order(row) for row in rows]}
+
 
 @app.get("/api/admin/orders")
 def get_admin_all_orders():
@@ -520,18 +559,22 @@ def get_admin_all_orders():
 
 
 @app.get("/api/orders/{order_id}")
-def get_order_details(order_id: str):
+def get_order_details(order_id: str, request: Request, user_id: str = "user_alex"):
     order = order_manager.get_order_by_id(order_id)
-    if not order:
+    if not order or order.get("user_id") != (request.state.user_id or user_id):
         raise HTTPException(status_code=404, detail="Order not found")
-    return order
+    return public_order(order)
 
 @app.post("/api/orders/{order_id}/refund")
-def refund_order(order_id: str, reason: Optional[str] = "Customer Request"):
+def refund_order(order_id: str, request: Request, reason: Optional[str] = "Customer Request", user_id: Optional[str] = None):
     """
     Issues a refund on Razorpay Gateway and updates customer account & inventory.
     """
-    res = payment_manager.process_refund(order_id=order_id, reason=reason or "Customer Request")
+    customer = request.state.user_id or user_id or "user_alex"
+    order = order_manager.get_order_by_id(order_id)
+    if not order or order["user_id"] != customer:
+        raise HTTPException(404, "Order not found")
+    res = payment_manager.process_refund(order_id=order_id, reason=(reason or "Customer Request")[:250])
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "Refund failed"))
     return res
@@ -549,6 +592,9 @@ def get_ap2_authorization_status(user_id: str = "user_alex"):
     """
     AP2 Protocol: Check if the user has an active cryptographically signed AP2 spending mandate for autonomous agent payments.
     """
+    if PAYMENT_MODE == "razorpay":
+        return {"authorized": False, "requires_confirmation": True, "spending_limit": 25000,
+                "message": "Review and approve one bag, then complete payment in Razorpay."}
     token = cart_manager.get_ap2_payment_token(user_id)
     if PAYMENT_MODE == "demo" and token and payment_manager.verify_ap2_spending_mandate(token, 0.01)["valid"]:
         return {
@@ -558,12 +604,11 @@ def get_ap2_authorization_status(user_id: str = "user_alex"):
             "protocol": token.get("protocol", "Google Agent Payments Protocol (AP2) v1.0"),
             "authorized_agent": token.get("authorized_agent", "nova_commerce_agent"),
             "valid_until": token.get("valid_until"),
-            "card_details": token.get("card_details", {}),
             "message": f"AP2 Auto-Pay Mandate active ({token.get('mandate_id', 'Verified')}). Agent can place orders autonomously via Razorpay without checkout popups."
         }
     return {
         "authorized": False,
-        "message": "AP2 not yet authorized. Complete one-time Razorpay setup via the '🔐 Authorize Auto-Pay' button."
+        "message": "Demo authorization is inactive. Confirm checkout in your bag."
     }
 
 
@@ -598,26 +643,46 @@ async def agent_autonomous_pay(req: CheckoutRequest):
         raise HTTPException(status_code=400, detail=res.get("error", "AP2 autonomous payment failed"))
     return res
 
+@app.get("/api/chat/history")
+@app.delete("/api/chat/history")
+async def customer_chat_history(
+    request: Request,
+    response: Response,
+    user_id: str = "user_alex",
+    session_id: UUID | None = Header(default=None, alias="X-Nova-Chat-Session"),
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await chat_sessions.customer_history(request.state.user_id or user_id, session_id, request.method == "DELETE")
+
+
+@app.get("/api/admin/chat/history")
+@app.delete("/api/admin/chat/history")
+async def owner_chat_history(request: Request):
+    return await chat_sessions.history_for("owner", request.method == "DELETE")
+
+
 @app.post("/api/chat")
-async def chat_with_agent(req: ChatRequest):
+async def chat_with_agent(
+    req: ChatRequest,
+    session_id: UUID | None = Header(default=None, alias="X-Nova-Chat-Session"),
+):
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
     
     agent_output = await commerce_agent.run_prompt(
         prompt=req.prompt,
         user_id=req.user_id,
-        conversation_history=req.conversation_history
+        session_id=session_id,
     )
-    return agent_output
+    return {k: agent_output.get(k) for k in ("response", "response_source", "checkout_payload")} | {"tool_calls": [{"name": t.get("name")} for t in agent_output.get("tool_calls", [])]}
 
 
 @app.post("/api/settings")
 def update_settings(req: SettingsRequest):
     if req.api_key:
-        commerce_agent.api_key = req.api_key
-        commerce_agent._init_client()
-    if req.model:
-        commerce_agent.model = req.model
+        raise HTTPException(400, "Client-supplied provider credentials are disabled.")
+    if req.model and req.model != configured_model():
+        raise HTTPException(400, "Model is pinned by server configuration.")
     return {
         "success": True,
         "message": "Settings updated",
@@ -633,9 +698,7 @@ def update_settings(req: SettingsRequest):
 @app.get("/api/agent-catalog")
 def get_agent_readable_catalog():
     """
-    Standards-compliant Agent-Readable Catalog adhering to UAP / ACP specifications.
-    Enables external and local autonomous AI agents to discover inventory, price floors,
-    dynamic surge states, and supported settlement rails.
+    Demonstration catalog for agent discovery. Wholesale costs stay private.
     """
     products = inventory_manager.get_all_products()
     items = []
@@ -655,7 +718,6 @@ def get_agent_readable_catalog():
                 "price": selling_price,
                 "priceCurrency": "INR",
                 "taxRate": 0.0,
-                "priceFloor": base_price,
                 "availability": "https://schema.org/InStock" if p.get("STOCK_REMAINING", 0) > 0 else "https://schema.org/OutOfStock",
                 "itemCondition": "https://schema.org/NewCondition"
             },
@@ -665,7 +727,7 @@ def get_agent_readable_catalog():
             "policies": {
                 "refund_window_hours": 24,
                 "shipping_coverage": "India Standard (0% Tax)",
-                "payment_rails": ["AP2_MANDATE", "RAZORPAY_INR"]
+                "payment_rails": ["RAZORPAY_INR"] if PAYMENT_MODE == "razorpay" else ["DEMO"]
             }
         })
     return {
@@ -677,8 +739,8 @@ def get_agent_readable_catalog():
         "merchant_endpoints": {
             "catalog": "/api/inventory",
             "quote": "/api/cart",
-            "autonomous_checkout": "/api/payment/agent-autopay",
-            "conversational_checkout": "/api/chat/conversational-checkout",
+            **({} if not access.demo_features() else {"autonomous_checkout": "/api/payment/agent-autopay",
+                                            "conversational_checkout": "/api/chat/conversational-checkout"}),
             "razorpay_checkout": "/api/payment/create-order",
             "cross_sells": "/api/cart/cross-sells"
         },
@@ -692,15 +754,16 @@ def get_ap2_manifest():
     """Manifest specification for Agentic Payments Protocol (AP2)."""
     return {
         "protocol": "AP2",
+        "demo_only": PAYMENT_MODE == "demo", "enabled": True, "approval": "per_checkout",
+        "implementation": "Nova direct checkout and payment mandates", "quote": "/api/payment/ap2/quote", "unattended_gateway": False,
         "version": "2.4",
         "issuer": "Nova: Agentic AI Store",
         "supported_currencies": ["INR"],
         "mandate_limits": {
             "max_single_transaction_inr": 25000.0,
-            "daily_cap_inr": 100000.0,
             "require_signature": True
         },
-        "settlement_rails": ["RAZORPAY_TEST_MODE", "TOKENIZED_MANDATE"],
+        "settlement_rails": ["RAZORPAY_CHECKOUT"] if PAYMENT_MODE == "razorpay" else ["DEMO"],
         "security_gates": {
             "base_price_floor_enforcement": True,
             "refund_window_hours": 24,
@@ -824,7 +887,7 @@ def conversational_checkout(req: ConversationalCheckoutRequest):
 
     res = payment_manager.autonomous_agent_pay(
         user_id=req.user_id,
-        shipping_address=req.shipping_address or cart_manager.get_customer_address(req.user_id)
+        shipping_address=req.shipping_address or (cart_manager.get_user(req.user_id) or {}).get("shipping_address")
     )
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "AP2 conversational checkout failed."))
@@ -922,8 +985,8 @@ def simulate_failure_mode(req: FailureSimulationRequest):
 
 
 class AdminChatRequest(RequestModel):
-    prompt: str = Field(min_length=1, max_length=10000)
-    conversation_history: Optional[List[Dict[str, str]]] = None
+    prompt: str = Field(min_length=1, max_length=2400)
+    conversation_history: Optional[List[Dict[str, str]]] = Field(default=None, max_length=10)
 
 class AdminInventoryUpdateRequest(RequestModel):
     product_id: str
@@ -977,13 +1040,17 @@ class AdminAcquireStockRequest(RequestModel):
     quantity: int = Field(default=20, gt=0, le=10000, strict=True)
     actor: Optional[str] = "Store Owner"
 
+class AdminRestockPolicyRequest(RequestModel):
+    minimum: int = Field(ge=0, le=10000, strict=True)
+    maximum: int = Field(ge=1, le=10000, strict=True)
+
 class AdminResetTreasuryRequest(RequestModel):
     bank_balance: Optional[float] = None
 
 class AdminNegotiateSalaryRequest(RequestModel):
     agent_name: str
     proposed_salary: float
-    rationale: Optional[str] = "Performance and store growth review"
+    rationale: Optional[str] = Field(default="Performance and store growth review", max_length=500)
 
 class AdminPaySalaryRequest(RequestModel):
     agent_name: Optional[str] = None
@@ -993,6 +1060,7 @@ class AdminUpdateSalaryRequest(RequestModel):
     agent_name: str
     new_salary: float
     status: Optional[str] = "Agreed"
+    offer_id: str | None = Field(default=None, max_length=32)
 
 class AdminBuyerTriggerRequest(RequestModel):
     buyer_id: str = "buyer_alex"
@@ -1011,7 +1079,7 @@ def get_admin_overview():
     orders = order_manager.get_all_orders()
     products = inventory_manager.get_all_products()
     reviews = review_manager.get_all_reviews()
-    agent_status = background_worker.get_status()
+    agent_status = fleet_status()
 
     total_revenue = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"])
     
@@ -1048,17 +1116,26 @@ def get_admin_overview():
 
 @app.get("/api/admin/agents/status")
 def get_admin_agents_status():
-    """Returns live telemetry for all 6 autonomous agents and their independent schedules."""
-    return background_worker.get_status()
+    """Returns live telemetry for all seven specialists and their independent schedules."""
+    return fleet_status()
 
 @app.post("/api/admin/agents/trigger")
 async def trigger_admin_agent(req: AdminAgentTriggerRequest):
     """Fires an instant autonomous execution cycle for an agent (non-blocking fire-and-forget)."""
+    if background_worker.resetting:
+        raise HTTPException(409, "Store reset is in progress.")
     agent_key = req.agent_key
     state = background_worker.agent_states.get(agent_key)
     if not state:
         raise HTTPException(status_code=404, detail=f"Unknown agent: '{agent_key}'")
-    # Reset last_run_ts so the background loop picks it up on next tick
+    if agent_key == "buyer_agents" and access.buyer_mode() == "unavailable":
+        raise HTTPException(403, "Buyer simulation disabled.")
+    if not (await asyncio.to_thread(controls.get)).get(agent_key, state.get("enabled", True)):
+        raise HTTPException(409, "Resume this agent before running a cycle.")
+    if database.ENABLED:
+        job = await asyncio.to_thread(database.enqueue, "cycle", {"agent": agent_key})
+        return {"success": True, "agent": agent_key, "status": "QUEUED", "job": job}
+    # Legacy JSON test adapter
     state["last_run_ts"] = 0.0
     # Fire-and-forget: schedule the cycle as a background task so HTTP returns immediately
     from backend.admin_agents import log_agent_action
@@ -1079,6 +1156,7 @@ def update_admin_agent_interval(req: AdminAgentIntervalRequest):
     res = background_worker.update_agent_interval(req.agent_key, req.interval_seconds)
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "Update failed"))
+    controls.mutate(lambda rows: {**rows, "interval:" + req.agent_key: req.interval_seconds})
     return res
 
 @app.get("/api/admin/agent-logs")
@@ -1105,7 +1183,23 @@ def get_admin_agent_rl(agent_name: Optional[str] = None):
         return {"agent": agent_name, "policy": pol.to_dict()}
     return {"fleet_rl": rl_manager.get_fleet_performance_report()}
 
+@app.get("/api/admin/inventory/restock-policy")
+def get_restock_policy():
+    return restock_policy.get()
+
+
+@app.put("/api/admin/inventory/restock-policy")
+@serialized
+def update_restock_policy(req: AdminRestockPolicyRequest):
+    if req.minimum > req.maximum:
+        raise HTTPException(400, "Minimum stock cannot exceed maximum stock.")
+    rules = req.model_dump()
+    restock_policy.set(rules)
+    return rules
+
+
 @app.post("/api/admin/inventory/update")
+@serialized
 def admin_update_inventory(req: AdminInventoryUpdateRequest):
     """Directly modifies stock, price, or base_price for a product."""
     updated = {}
@@ -1216,13 +1310,13 @@ def get_admin_agent_conversations(agent_name: Optional[str] = None, limit: int =
 
 @app.get("/api/admin/ceo/report")
 async def get_ceo_report():
-    """Triggers the CEO Agent to generate an on-demand strategic report for the Owner."""
+    """Triggers the CEO to generate an on-demand strategic report for the Owner."""
     report = await ceo_agent.generate_owner_report()
     return report
 
 @app.post("/api/admin/chat")
 async def admin_chat(req: AdminChatRequest):
-    """Owner Direct AI Command Center endpoint — directly consults and commands CEO Agent (No Middleman)."""
+    """Read-only executive briefing grounded in store metrics."""
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
     
@@ -1275,12 +1369,12 @@ def get_agent_salaries():
 
 @app.post("/api/admin/salaries/negotiate")
 async def negotiate_agent_salary(req: AdminNegotiateSalaryRequest):
-    """Interactive multi-agent salary negotiation with AI agents formulating reasoned counter-offers."""
+    """Evaluate an owner's proposed rate and return the specialist's offer."""
     res = await salary_manager.negotiate_salary(
         agent_name=req.agent_name,
         proposed_salary=req.proposed_salary,
         rationale=req.rationale or "Performance review",
-        speaker="Store Owner / CEO"
+        speaker="Store Owner"
     )
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "Negotiation failed"))
@@ -1296,10 +1390,13 @@ def pay_agent_salaries(req: AdminPaySalaryRequest):
 
 @app.post("/api/admin/salaries/update")
 def update_agent_salary(req: AdminUpdateSalaryRequest):
-    """Directly sets an agent's salary amount."""
-    res = salary_manager.update_agent_salary(agent_name=req.agent_name, new_salary=req.new_salary, status=req.status or "Agreed")
+    """Apply the authenticated owner's salary decision."""
+    res = salary_manager.update_agent_salary(
+        agent_name=req.agent_name, new_salary=req.new_salary, status=req.status or "Agreed",
+        actor="Store Owner", offer_id=req.offer_id,
+    )
     if not res.get("success"):
-        raise HTTPException(status_code=400, detail=res.get("error", "Salary update failed"))
+        raise HTTPException(status_code=409 if res.get("conflict") else 400, detail=res.get("error", "Salary update failed"))
     return res
 
 
@@ -1310,32 +1407,37 @@ def update_agent_salary(req: AdminUpdateSalaryRequest):
 @app.get("/api/admin/buyers")
 def get_ai_buyers():
     """Returns all 5 AI buyer personas, activity statuses, total spent, and preferences."""
-    buyers = buyer_agents_fleet.get_all_buyers()
+    mode = access.buyer_mode()
+    buyers = []
+    if mode == "razorpay_test":
+        buyers = buyer_agents_fleet.gateway_buyers()
+    elif mode == "demo":
+        buyers = buyer_agents_fleet.get_all_buyers()
     return {
         "success": True,
         "count": len(buyers),
+        "mode": mode,
         "buyers": buyers
     }
 
 @app.post("/api/admin/buyers/trigger")
 async def trigger_ai_buyer(req: AdminBuyerTriggerRequest):
     """Fires an autonomous shopping cycle for a buyer (non-blocking fire-and-forget)."""
+    if background_worker.resetting:
+        raise HTTPException(409, "Store reset is in progress.")
     b_id = req.buyer_id.lower().strip()
-    async def _fire():
-        try:
-            if b_id in ["all", "all_buyers", "everyone"]:
-                await buyer_agents_fleet.run_all_buyers_step()
-            else:
-                await buyer_agents_fleet.execute_buyer_step(b_id)
-        except Exception as e:
-            print(f"[BuyerTrigger] Background error: {e}", flush=True)
-    asyncio.create_task(_fire())
-    return {
-        "success": True,
-        "buyer_id": b_id,
-        "message": f"AI buyer '{b_id}' cycle queued — executing in background.",
-        "status": "QUEUED"
-    }
+    if b_id in {"all", "all_buyers", "everyone"}:
+        b_id = "all"
+    elif not await buyer_agents_fleet.get_buyer_by_id_async(b_id):
+        raise HTTPException(404, "Buyer not found.")
+    if database.ENABLED:
+        job = await asyncio.to_thread(database.enqueue, "cycle", {"agent": "buyer_agents", "buyer_id": b_id})
+        return {"success": True, "buyer_id": b_id, "status": "QUEUED", "job": job}
+    task = asyncio.create_task(background_worker.trigger_buyers(b_id))
+    app.state.manual_tasks.add(task)
+    task.add_done_callback(app.state.manual_tasks.discard)
+    return {"success": True, "buyer_id": b_id, "status": "QUEUED"}
+
 
 @app.post("/api/admin/buyers/toggle")
 def toggle_ai_buyers(req: AdminBuyerToggleRequest):
@@ -1345,10 +1447,12 @@ def toggle_ai_buyers(req: AdminBuyerToggleRequest):
         b_state["enabled"] = req.enabled
     else:
         b_state["enabled"] = not b_state.get("enabled", True)
+    key = "gateway_buyer_schedule" if access.buyer_mode() == "razorpay_test" else "buyer_agents"
+    controls.mutate(lambda rows: {**rows, key: b_state["enabled"]})
     return {
         "success": True,
         "enabled": b_state["enabled"],
-        "message": f"Autonomous Buyer Simulation is now {'ENABLED' if b_state['enabled'] else 'PAUSED'}."
+        "message": f"AI buyer schedule is now {'ENABLED' if b_state['enabled'] else 'PAUSED'}."
     }
 
 class AdminBuyerIntervalRequest(RequestModel):
@@ -1358,22 +1462,13 @@ class AdminBuyerIntervalRequest(RequestModel):
 @app.post("/api/admin/buyers/interval")
 def update_ai_buyer_interval(req: AdminBuyerIntervalRequest):
     """Updates browsing schedule interval for AI buyers fleet or a specific buyer."""
-    interval_sec = max(5, int(req.interval_seconds))
-    background_worker.update_agent_interval("buyer_agents", interval_sec)
-    b_id = (req.buyer_id or "all").lower().strip()
-    buyers = buyer_agents_fleet.get_all_buyers()
-    if b_id in ["all", "all_buyers"]:
-        for b in buyers:
-            b["interval_seconds"] = interval_sec
-            b["next_action_ts"] = time.time() + interval_sec
-    else:
-        buyer = next((b for b in buyers if b["id"] == b_id), None)
-        if not buyer:
-            raise HTTPException(status_code=404, detail="Buyer not found")
-        if buyer:
-            buyer["interval_seconds"] = interval_sec
-            buyer["next_action_ts"] = time.time() + interval_sec
-    buyer_agents_fleet._write_buyers(buyers)
+    interval_sec = min(3600, max(5, req.interval_seconds))
+    buyer_id = (req.buyer_id or "all").lower().strip()
+    if buyer_id == "all_buyers":
+        buyer_id = "all"
+    if buyer_id != "all" and not buyer_agents_fleet.get_buyer_by_id(buyer_id):
+        raise HTTPException(404, "Buyer not found.")
+    buyer_agents_fleet.set_interval(buyer_id, interval_sec)
     return {
         "success": True,
         "buyer_id": req.buyer_id,
@@ -1396,70 +1491,92 @@ async def start_ceo_discussion(req: AdminCEODiscussionRequest):
     return res
 
 @app.post("/api/admin/reset-store")
+async def reset_store_complete():
+    """Quiesce local workers and reset store records in one transaction."""
+    if not access.store_reset_available():
+        raise HTTPException(403, "Store reset requires the local demo or Razorpay test profile.")
+    if background_worker.resetting:
+        raise HTTPException(409, "Store reset is already in progress.")
+    background_worker.resetting = True
+    background_worker.reset_requested.set()
+    try:
+        async with AsyncExitStack() as locks:
+            async def drain_worker():
+                await locks.enter_async_context(delivery_lock)
+                for lock in tuple(background_worker._agent_locks.values()):
+                    await locks.enter_async_context(lock)
+
+            try:
+                await asyncio.wait_for(drain_worker(), timeout=25)
+            except TimeoutError:
+                raise HTTPException(409, "Agent work is still running. Wait for the current run to finish and retry.")
+            result = await asyncio.to_thread(_reset_store_records)
+            now = time.time()
+            for agent in background_worker.agent_states.values():
+                agent.update(last_run=None, last_run_ts=now, last_error=None, last_summary=None,
+                             actions_count=0, error_count=0, status="RUNNING 24/7")
+            return result
+    finally:
+        background_worker.reset_requested.clear()
+        background_worker.resetting = False
+
+
 @serialized
-def reset_store_complete():
-    """
-    Resets the store to initial clean state:
-    1. Sets all 27 products inventory stock to 0 STOCK (wholesale restock required).
-    2. Resets all orders to empty.
-    3. Resets customer reviews to empty.
-    4. Resets Treasury Bank Balance to default ₹1,000.0.
-    5. Resets specialist agent salaries to CEO base ₹50.0 / 100 cycles with 0 total earned.
-    6. Resets all 5 AI buyers with staggered random 0-5m purchase schedules.
-    7. Clears all active shopping carts.
-    8. Clears message bus history, agent inboxes, conversation turns, and audit logs.
-    """
+def _reset_store_records():
     from backend.admin_agents import conversation_history, LOGS_FILE, _log_lock
 
-    # 1. Reset inventory to 0 stock
+    if RAZORPAY_TEST:
+        # Keep retired references so delayed webhooks cannot affect the new store.
+        from backend.settlement import retired_test_payments
+        order_refs = {ref: True for ref, intent in payment_manager._intents.get().items()
+                      if not intent.get("is_sandbox")}
+        refund_refs = {ref: True for ref in refunds.get()}
+        retired_test_payments.mutate(lambda saved: {
+            "orders": {**saved.get("orders", {}), **order_refs},
+            "refunds": {**saved.get("refunds", {}), **refund_refs},
+        })
+
     products = inventory_manager.get_all_products()
-    for p in products:
-        p["STOCK_REMAINING"] = 0
-        base_p = float(p.get("BASE_PRICE") or 10.0)
-        p["PRICE"] = round(base_p * 1.25, 2)
+    for product in products:
+        product["STOCK_REMAINING"] = 0
+        product["PRICE"] = round(float(product.get("BASE_PRICE") or 10.0) * 1.25, 2)
     inventory_manager._write_inventory(products)
-
-    # 2. Reset orders
     order_manager._write_orders([])
-
-    # 3. Reset customer reviews
     review_manager._write_reviews([])
-
-    # 4. Reset treasury to 10000.0
+    if database.ENABLED:
+        database.execute("DELETE FROM nova_ledger")
     treasury_manager.reset_treasury(new_balance=10000.0)
-
-    # 5. Reset salaries
     salary_manager.reset_salaries()
-
-    # 6. Reset buyers with staggered 0-5m countdowns
     buyer_agents_fleet.reset_buyers()
 
-    # 7. Clear carts
     users = cart_manager._read_users()
     for user in users:
         user["cart"] = []
-        user.pop("ap2_payment_token", None)
+        for field in ("ap2_payment_token", "coupon_percent", "coupon_code"):
+            user.pop(field, None)
     cart_manager._write_users(users)
     campaign_orchestrator.store.set([])
     payment_manager._intents.set({})
+    holds.set({})
+    refunds.set({})
+    chat_sessions.clear_customer_sessions()
+    chat_sessions.store.set({})
+    AsyncJSONStore(data_file("checkout_keys.json"), dict).set({})
+    if database.ENABLED:
+        database.execute("DELETE FROM nova_outbox")
 
-    # 8. Clear message bus, conversation history, and audit logs
     message_bus.clear_history()
     conversation_history.clear()
     task_manager.clear()
     idempotency_manager.clear()
-
     with _log_lock:
-        try:
-            with open(LOGS_FILE, "w", encoding="utf-8") as f:
-                json.dump([], f)
-        except Exception:
-            pass
+        AsyncJSONStore(LOGS_FILE, list).set([])
 
     return {
         "success": True,
         "bank_balance": 10000.0,
-        "message": "Store successfully reset: All 27 products at 0 stock (Wholesale restock required), Orders & Reviews cleared, Bank Balance reset to ₹10,000.0, Staff Salaries reset to ₹50/100 cycles, and AI Shoppers staggered across 0–5 minutes."
+        "products_reset": len(products),
+        "message": "Store reset to zero stock and a ₹10,000 treasury balance.",
     }
 
 

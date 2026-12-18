@@ -13,6 +13,7 @@ Risk Levels:
 """
 
 from dataclasses import dataclass, field
+from backend.agent_directory import agent_name as canonical_agent_name
 from typing import Dict, Any, List, Optional
 from backend.policy_engine import PolicyResult
 
@@ -104,7 +105,7 @@ class ToolRegistry:
             reason=f"Agent '{agent_name}' is unauthorized to call tool '{tool_name}'. Allowed agents: {tool.allowed_agents}.",
             policy="TOOL_AUTHORIZATION_POLICY",
             risk_level="critical",
-            required_approval="Store Owner" if tool.risk_level == "critical" else "CEO Agent"
+            required_approval="Store Owner" if tool.risk_level == "critical" else "CEO"
         )
 
     def _register_default_tools(self):
@@ -159,7 +160,7 @@ class ToolRegistry:
                     "product_name": {"type": ["string", "null"]}
                 }
             },
-            allowed_agents=["Customer AI (Nova)", "Store Owner", "Review and Feedback Manager"],
+            allowed_agents=["Customer AI (Nova)", "Store Owner", "Review and Feedback"],
             risk_level="low"
         ))
 
@@ -281,7 +282,7 @@ class ToolRegistry:
                 },
                 "required": ["agent", "objective"]
             },
-            allowed_agents=["CEO Agent", "Store Owner"],
+            allowed_agents=["CEO", "Store Owner"],
             risk_level="medium",
             emits_events=["AGENT_TASK_CREATED"]
         ))
@@ -298,7 +299,7 @@ class ToolRegistry:
                 },
                 "required": ["agent", "question"]
             },
-            allowed_agents=["CEO Agent", "Store Owner"],
+            allowed_agents=["CEO", "Store Owner"],
             risk_level="low"
         ))
 
@@ -313,7 +314,7 @@ class ToolRegistry:
                 },
                 "required": ["scenario"]
             },
-            allowed_agents=["CEO Agent", "Store Owner"],
+            allowed_agents=["CEO", "Store Owner"],
             risk_level="low"
         ))
 
@@ -326,7 +327,7 @@ class ToolRegistry:
                     "timeframe_days": {"type": "integer", "description": "Forecast horizon (default 7 days)"}
                 }
             },
-            allowed_agents=["CEO Agent", "Store Owner"],
+            allowed_agents=["CEO", "Store Owner"],
             risk_level="low"
         ))
 
@@ -334,7 +335,7 @@ class ToolRegistry:
             name="get_anomaly_report",
             description="Inspect all business, inventory, pricing, and payment anomalies across the fleet.",
             input_schema={"type": "object", "properties": {}},
-            allowed_agents=["CEO Agent", "Store Owner"],
+            allowed_agents=["CEO", "Store Owner"],
             risk_level="low"
         ))
 
@@ -351,7 +352,7 @@ class ToolRegistry:
                 },
                 "required": ["reason", "risk", "proposed_action"]
             },
-            allowed_agents=["CEO Agent", "Finance Manager Agent", "Store Owner"],
+            allowed_agents=["CEO", "Finance Manager", "Store Owner"],
             risk_level="medium",
             emits_events=["OWNER_DIRECTIVE"]
         ))
@@ -367,7 +368,7 @@ class ToolRegistry:
                 },
                 "required": ["product_id"]
             },
-            allowed_agents=["Price Manager Agent", "Store Owner"],
+            allowed_agents=["Price Manager", "Store Owner"],
             risk_level="low"
         ))
 
@@ -384,7 +385,7 @@ class ToolRegistry:
                 },
                 "required": ["product_id", "recommended_price", "reason"]
             },
-            allowed_agents=["Price Manager Agent", "Store Owner"],
+            allowed_agents=["Price Manager", "Store Owner"],
             risk_level="high",
             requires_policy=True,
             emits_events=["PRICE_CHANGED"]
@@ -401,13 +402,13 @@ class ToolRegistry:
                 },
                 "required": ["product_id"]
             },
-            allowed_agents=["Inventory Manager Agent", "Store Owner"],
+            allowed_agents=["Inventory Manager", "Store Owner"],
             risk_level="low"
         ))
 
         self.register(ToolDefinition(
             name="create_purchase_request",
-            description="Create formal wholesale restock request submitted to CEO Agent for treasury approval.",
+            description="Create formal wholesale restock request submitted to CEO for treasury approval.",
             input_schema={
                 "type": "object",
                 "properties": {
@@ -417,7 +418,7 @@ class ToolRegistry:
                 },
                 "required": ["product_id", "quantity"]
             },
-            allowed_agents=["Inventory Manager Agent", "Store Owner"],
+            allowed_agents=["Inventory Manager", "Store Owner"],
             risk_level="high",
             requires_policy=True,
             emits_events=["RESTOCK_REQUESTED"]
@@ -436,7 +437,7 @@ class ToolRegistry:
                 },
                 "required": ["product_id", "counted_quantity", "reason"]
             },
-            allowed_agents=["Inventory Manager Agent", "Store Owner"],
+            allowed_agents=["Inventory Manager", "Store Owner"],
             risk_level="high",
             requires_policy=True,
             idempotent=True,
@@ -456,7 +457,7 @@ class ToolRegistry:
                 },
                 "required": ["order_id", "target_state"]
             },
-            allowed_agents=["Order Management Agent", "Store Owner"],
+            allowed_agents=["Order Manager", "Store Owner"],
             risk_level="high",
             requires_policy=True,
             idempotent=True
@@ -471,7 +472,7 @@ class ToolRegistry:
                     "order_id": {"type": ["string", "null"], "description": "Optional specific order ID"}
                 }
             },
-            allowed_agents=["Order Management Agent", "Store Owner"],
+            allowed_agents=["Order Manager", "Store Owner"],
             risk_level="low"
         ))
 
@@ -521,7 +522,7 @@ class ToolRegistry:
                 },
                 "required": ["order_id", "reason"]
             },
-            allowed_agents=["Finance Manager Agent", "Store Owner"],
+            allowed_agents=["Finance Manager", "Store Owner"],
             risk_level="critical",
             requires_policy=True,
             idempotent=True,
@@ -532,7 +533,7 @@ class ToolRegistry:
             name="reconcile_payments",
             description="Audit orders vs payment provider vs treasury vs refunds to detect payment discrepancies, orphan records, and balance mismatches.",
             input_schema={"type": "object", "properties": {}},
-            allowed_agents=["Finance Manager Agent", "Store Owner"],
+            allowed_agents=["Finance Manager", "Store Owner"],
             risk_level="low",
             emits_events=["PAYMENT_RECONCILED"]
         ))
@@ -542,7 +543,7 @@ class ToolRegistry:
             name="cluster_review_issues",
             description="Cluster customer feedback topics and identify recurring complaints, defects, and satisfaction drivers.",
             input_schema={"type": "object", "properties": {}},
-            allowed_agents=["Review and Feedback Manager", "Store Owner"],
+            allowed_agents=["Review and Feedback", "Store Owner"],
             risk_level="low"
         ))
 
@@ -558,7 +559,7 @@ class ToolRegistry:
                 },
                 "required": ["product_id", "issue"]
             },
-            allowed_agents=["Review and Feedback Manager", "Store Owner"],
+            allowed_agents=["Review and Feedback", "Store Owner"],
             risk_level="medium",
             emits_events=["PRODUCT_QUALITY_ALERT"]
         ))
@@ -568,7 +569,7 @@ class ToolRegistry:
             name="validate_business_invariants",
             description="Continuous Integration / QA: inspects storewide invariants (no negative inventory, no negative treasury, no duplicate refunds, no invalid order states, no prices below BASE_PRICE).",
             input_schema={"type": "object", "properties": {}},
-            allowed_agents=["AI Buyer Fleet", "Store Owner", "CEO Agent"],
+            allowed_agents=["AI Buyer Fleet", "Store Owner", "CEO"],
             risk_level="low"
         ))
 

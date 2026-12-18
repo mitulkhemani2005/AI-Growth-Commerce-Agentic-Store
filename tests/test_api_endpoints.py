@@ -37,6 +37,7 @@ def test_api_acquire_stock():
     inv_res = client.get("/api/inventory")
     products = inv_res.json()["products"]
     prod_id = products[0]["id"]
+    assert client.post("/api/admin/inventory/update", json={"product_id": prod_id, "stock": 7}).is_success
 
     res = client.post("/api/admin/treasury/acquire-stock", json={
         "product_id": prod_id,
@@ -46,7 +47,9 @@ def test_api_acquire_stock():
     assert res.status_code == 200
     data = res.json()
     assert data["success"] is True
-    assert data["quantity_acquired"] == 5
+    assert data["quantity_acquired"] == 3
+    assert data["product"]["STOCK_REMAINING"] == 10
+    assert client.post("/api/admin/treasury/acquire-stock", json={"product_id": prod_id, "quantity": 1}).status_code == 400
 
 def test_api_trigger_buyer():
     res = client.post("/api/admin/buyers/trigger", json={

@@ -1,6 +1,7 @@
-import React, { useState, useEffect } from 'react';
+import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { StoreProvider, useStore } from './context/StoreContext';
 import { AdminProvider, useAdmin } from './context/AdminContext';
+import { api, novaChatSessionKey } from './api/client';
 
 // Shared
 import Header from './components/shared/Header';
@@ -16,36 +17,39 @@ import RazorpayConfigModal from './components/storefront/RazorpayConfigModal';
 import UserSwitchModal from './components/storefront/UserSwitchModal';
 
 // Admin Components
-import AdminSidebar from './components/admin/AdminSidebar';
-import OverviewTab from './components/admin/OverviewTab';
-import ActivityPanel from './components/admin/ActivityPanel';
-import CampaignsTab from './components/admin/CampaignsTab';
-import AuditTrailTab from './components/admin/AuditTrailTab';
-import TreasuryTab from './components/admin/TreasuryTab';
-import BuyersTab from './components/admin/BuyersTab';
-import AgentsTab from './components/admin/AgentsTab';
-import OrdersTab from './components/admin/OrdersTab';
-import InventoryTab from './components/admin/InventoryTab';
-import RefundsTab from './components/admin/RefundsTab';
-import ReviewsTab from './components/admin/ReviewsTab';
-import CEOChatTab from './components/admin/CEOChatTab';
-import SalaryNegotiationModal from './components/admin/SalaryNegotiationModal';
-import AddProductModal from './components/admin/AddProductModal';
-import BulkPriceModal from './components/admin/BulkPriceModal';
-import ResetStoreModal from './components/admin/ResetStoreModal';
+const AdminSidebar = lazy(() => import('./components/admin/AdminSidebar'));
+const OverviewTab = lazy(() => import('./components/admin/OverviewTab'));
+const ActivityPanel = lazy(() => import('./components/admin/ActivityPanel'));
+const CampaignsTab = lazy(() => import('./components/admin/CampaignsTab'));
+const AuditTrailTab = lazy(() => import('./components/admin/AuditTrailTab'));
+const TreasuryTab = lazy(() => import('./components/admin/TreasuryTab'));
+const BuyersTab = lazy(() => import('./components/admin/BuyersTab'));
+const AgentsTab = lazy(() => import('./components/admin/AgentsTab'));
+const OrdersTab = lazy(() => import('./components/admin/OrdersTab'));
+const InventoryTab = lazy(() => import('./components/admin/InventoryTab'));
+const RefundsTab = lazy(() => import('./components/admin/RefundsTab'));
+const ReviewsTab = lazy(() => import('./components/admin/ReviewsTab'));
+const CEOChatTab = lazy(() => import('./components/admin/CEOChatTab'));
+const SalaryNegotiationModal = lazy(() => import('./components/admin/SalaryNegotiationModal'));
+const AddProductModal = lazy(() => import('./components/admin/AddProductModal'));
+const BulkPriceModal = lazy(() => import('./components/admin/BulkPriceModal'));
+const ResetStoreModal = lazy(() => import('./components/admin/ResetStoreModal'));
 
+
+const SystemView = lazy(() => import('./SystemView'));
+function viewFromPath() {
+  return window.location.pathname === '/system' ? 'system' : window.location.pathname.startsWith('/admin') ? 'admin' : 'store';
+}
 
 function MainApp() {
-  const [currentView, setCurrentView] = useState(() => {
-    return window.location.pathname.startsWith('/admin') ? 'admin' : 'store';
-  });
+  const [currentView, setCurrentView] = useState(viewFromPath);
 
   const [activeCategory, setActiveCategory] = useState('ALL');
   const [isNovaOpen, setIsNovaOpen] = useState(false);
   const [ownerAccessRequired, setOwnerAccessRequired] = useState(false);
   const [ownerToken, setOwnerToken] = useState('');
 
-  const { toastMessage, currentUser } = useStore();
+  const { toastMessage, currentUser, serviceStatus } = useStore();
   const { activeTab, loadAllAdminData } = useAdmin();
 
   useEffect(() => {
@@ -53,7 +57,7 @@ function MainApp() {
   }, [currentView, loadAllAdminData]);
 
   useEffect(() => {
-    const onPopState = () => setCurrentView(window.location.pathname.startsWith('/admin') ? 'admin' : 'store');
+    const onPopState = () => setCurrentView(viewFromPath());
     const onOwnerAccess = () => setOwnerAccessRequired(true);
     window.addEventListener('popstate', onPopState);
     window.addEventListener('nova:owner-access-required', onOwnerAccess);
@@ -64,9 +68,10 @@ function MainApp() {
   }, []);
 
   useEffect(() => {
-    const targetPath = currentView === 'admin' ? '/admin' : '/';
+    const targetPath = currentView === 'system' ? '/system' : currentView === 'admin' ? '/admin' : '/';
     if (window.location.pathname !== targetPath && window.history.pushState) {
       window.history.pushState(null, '', targetPath);
+      window.scrollTo(0, 0);
     }
   }, [currentView]);
 
@@ -74,7 +79,7 @@ function MainApp() {
     <div className="app-container">
       {/* Toast Alert Banner */}
       {toastMessage && (
-        <div style={{
+        <div role="status" style={{
           position: 'fixed',
           top: '110px',
           right: '24px',
@@ -102,6 +107,25 @@ function MainApp() {
         activeCategory={activeCategory}
         setActiveCategory={setActiveCategory}
       />
+
+      {currentView === 'system' && <Suspense fallback={<p className="page-width" role="status">Opening the project explorer…</p>}><SystemView navigate={setCurrentView}/></Suspense>}
+      {currentView === 'store' && serviceStatus?.access_mode === 'server' && <form className="customer-login" onSubmit={event => {
+        event.preventDefault();
+        const token = new FormData(event.target).get('token')?.trim();
+        if (token) sessionStorage.setItem('novaCustomerToken', token);
+        else {
+          const key = novaChatSessionKey(currentUser.id);
+          const chatSession = sessionStorage.getItem(key);
+          if (chatSession) void api.chatHistory(currentUser.id, true, chatSession).catch(() => {});
+          sessionStorage.removeItem(key);
+          sessionStorage.removeItem('novaCustomerToken');
+        }
+        location.reload();
+      }}>
+        <strong>{currentUser.signedIn ? 'Signed in as ' + currentUser.name : 'Customer access'}</strong>
+        {!currentUser.signedIn && <input required type="password" name="token" autoComplete="off" placeholder="Customer token" aria-label="Customer access token" />}
+        <button type="submit" className="button button-dark">{currentUser.signedIn ? 'Sign out' : 'Sign in'}</button>
+      </form>}
 
       {/* View 1: Customer Storefront (Nike-Style Editorial) */}
       {currentView === 'store' && (
@@ -131,14 +155,14 @@ function MainApp() {
 
           {/* Floating Athletic Nova AI Copilot Capsule & Flyout */}
           <NovaCopilot
-            key={currentUser.id}
+            key={'copilot-' + currentUser.id}
             isOpen={isNovaOpen}
             setIsOpen={setIsNovaOpen}
           />
 
           <footer className="site-footer page-width"><span className="brand"><span className="brand-symbol">✳</span>nova.</span><p>Considered tech. Intelligent commerce.</p><span>Designed for your everyday.</span></footer>
           {/* Modals & Drawers */}
-          <CartDrawer />
+          <CartDrawer key={'bag-' + currentUser.id} />
           <OrdersModal />
           <RazorpayConfigModal />
           <UserSwitchModal />
@@ -147,7 +171,7 @@ function MainApp() {
 
       {/* View 2: Store Owner Command Studio */}
       {currentView === 'admin' && (
-        <div className="admin-layout">
+        <Suspense fallback={<p role="status">Loading Operations…</p>}><div className="admin-layout">
           <AdminSidebar onOpenStorefront={() => setCurrentView('store')} />
           <section className="admin-main-view">
             {ownerAccessRequired && (
@@ -185,7 +209,7 @@ function MainApp() {
           <AddProductModal />
           <BulkPriceModal />
           <ResetStoreModal />
-        </div>
+        </div></Suspense>
       )}
     </div>
   );

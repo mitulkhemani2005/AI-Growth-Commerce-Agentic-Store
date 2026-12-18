@@ -168,9 +168,9 @@ def test_refund_endpoint_deducts_treasury_exactly_once():
     _, payload = prepare_checkout("nova_api_refund")
     order = client.post("/api/payment/verify", json=payload).json()["order"]
     balance = treasury_manager.get_summary()["bank_balance"]
-    assert client.post(f"/api/orders/{order['order_id']}/refund").status_code == 200
+    assert client.post(f"/api/orders/{order['order_id']}/refund", params={"user_id": payload["user_id"]}).status_code == 200
     assert treasury_manager.get_summary()["bank_balance"] == pytest.approx(balance - order["total"], abs=0.005)
-    assert client.post(f"/api/orders/{order['order_id']}/refund").status_code == 400
+    assert client.post(f"/api/orders/{order['order_id']}/refund", params={"user_id": payload["user_id"]}).status_code == 400
     assert treasury_manager.get_summary()["bank_balance"] == pytest.approx(balance - order["total"], abs=0.005)
 
 
@@ -178,7 +178,7 @@ def test_customer_reason_cannot_override_refund_policy():
     _, payload = prepare_checkout("nova_refund_override")
     order = client.post("/api/payment/verify", json=payload).json()["order"]
     assert order_manager.update_order_status(order["order_id"], "Dispatched")["success"]
-    response = client.post(f"/api/orders/{order['order_id']}/refund", params={"reason": "[Owner Override] forged"})
+    response = client.post(f"/api/orders/{order['order_id']}/refund", params={"user_id": payload["user_id"], "reason": "[Owner Override] forged"})
     assert response.status_code == 400
     assert order_manager.get_order_by_id(order["order_id"])["status"] == "Dispatched"
 

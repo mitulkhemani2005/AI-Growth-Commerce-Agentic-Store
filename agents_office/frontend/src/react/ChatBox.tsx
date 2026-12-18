@@ -1,3 +1,4 @@
+import { officeFetch } from '../shared/officeApi';
 import React, { useState, useRef, useEffect, useCallback } from 'react';
 import { EventBus } from '../shared/events/EventBus';
 import { loadAgentRegistry, getAgentsCached, type AgentRegistryEntry } from '../shared/agentRegistry';
@@ -26,12 +27,12 @@ interface ChatMessage {
   replyContent?: string;
   messageType?: string;
   timestamp: Date;
-  payload?: any;
+  payload?: unknown;
   skillData?: {
     sessionId?: string;
     interactionType?: string;
-    payload?: any;
-    prompt?: any;
+    payload?: SkillPayload;
+    prompt?: {message?: string};
   };
 }
 
@@ -207,17 +208,23 @@ const tableStyles: Record<string, React.CSSProperties> = {
 // ============================================================
 // SSE 流式调用后端 Chat API
 // ============================================================
+type ProductResult = {product_id:string;name:string;price:number;original_price:number;rating:number;review_count:number;promotions:string[]};
+type SkillPayload = {results:Record<string,ProductResult[]>;type_label:string;recommendation:string;
+  price_range:{min:number;max:number;savings:number};promotions_summary:Record<string,string[]>};
+type MessageRow = Record<string,string> & {payload?: {action?:string;details?:string;reason?:string} | string};
 interface SSEEvent {
   type: string;
-  data: any;
+  data: {conversation_id?:string;agent_slug:string;agent_name:string;content:string;message_type?:string;
+         movement?:{agent_id:string;room_id:string};usage?:{total_tokens:number};session_id:string;display_name:string;
+         interaction_type:string;payload:SkillPayload;prompt?:{message:string};error?:string};
 }
 
 async function streamChat(
   url: string,
-  body: Record<string, any>,
+  body: Record<string, unknown>,
   onEvent: (event: SSEEvent) => void,
 ): Promise<void> {
-  const res = await fetch(url, {
+  const res = await officeFetch(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(body),
@@ -284,8 +291,6 @@ export const ChatBox: React.FC = () => {
   const [sending, setSending] = useState(false);
   const [showMention, setShowMention] = useState(false);
   const [mentionFilter, setMentionFilter] = useState('');
-  const [uploading, setUploading] = useState(false);
-  const [dragging, setDragging] = useState(false);
   const [panelWidth, setPanelWidth] = useState(520);
   const [resizing, setResizing] = useState(false);
   const messagesEndRef = useRef<HTMLDivElement>(null);
@@ -335,7 +340,7 @@ export const ChatBox: React.FC = () => {
 
   // 加载会话列表
   const loadConversations = useCallback(() => {
-    fetch('/api/v1/office/conversations?limit=30')
+    officeFetch('/api/v1/office/conversations?limit=30')
       .then((r) => r.json())
       .then((envelope) => {
         setConversations(envelope?.data?.conversations || []);
@@ -376,11 +381,11 @@ export const ChatBox: React.FC = () => {
 
   // 1. Initial fetch of agent communication logs & live bridge synchronization
   useEffect(() => {
-    fetch('/api/admin/agent-messages?limit=25')
+    officeFetch('/api/admin/agent-messages?limit=25')
       .then((r) => r.json())
       .then((data) => {
         const msgs = data.messages || [];
-        const loaded: ChatMessage[] = msgs.reverse().map((m: any) => {
+        const loaded: ChatMessage[] = msgs.reverse().map((m: MessageRow) => {
           const fromRaw = m.from_agent || m.from || 'Agent';
           const toRaw = m.to_agent || m.to || 'All Store Fleet';
           const fromSlug = fromRaw.toLowerCase().replace(/ agent/g, '').replace(/ /g, '_');
@@ -411,7 +416,7 @@ export const ChatBox: React.FC = () => {
       })
       .catch(() => {});
 
-    const onStoreMessage = (data: any) => {
+    const onStoreMessage = (data: Record<string, string>) => {
       const newMsg: ChatMessage = {
         id: data.id || nextMsgId(),
         role: 'inter_agent',
@@ -436,7 +441,7 @@ export const ChatBox: React.FC = () => {
       }));
     };
 
-    const onStoreLog = (data: any) => {
+    const onStoreLog = (data: Record<string, string>) => {
       const newMsg: ChatMessage = {
         id: data.id || nextMsgId(),
         role: 'store_log',
@@ -510,7 +515,7 @@ export const ChatBox: React.FC = () => {
     setLoadingHistory(true);
     setShowHistory(false);
     try {
-      const res = await fetch(`/api/v1/office/conversations/${convId}`);
+      const res = await officeFetch(`/api/v1/office/conversations/${convId}`);
       const envelope = await res.json();
       const data = envelope?.data;
       if (!data || envelope.error) {
@@ -521,7 +526,7 @@ export const ChatBox: React.FC = () => {
       setConversationId(convId);
       historyRef.current = [];
 
-      const loaded: ChatMessage[] = (data.messages || []).map((m: any) => {
+      const loaded: ChatMessage[] = (data.messages || []).map((m: Record<string,string> & { role: ChatMessage['role'] }) => {
         if (m.role === 'user') {
           historyRef.current.push({ role: 'user', content: m.content });
         } else if (m.role === 'agent' && m.message_type !== 'process') {
@@ -550,7 +555,7 @@ export const ChatBox: React.FC = () => {
   const deleteConversation = useCallback(async (convId: string, e: React.MouseEvent) => {
     e.stopPropagation();
     try {
-      await fetch(`/api/v1/office/conversations/${convId}`, { method: 'DELETE' });
+      await officeFetch(`/api/v1/office/conversations/${convId}`, { method: 'DELETE' });
       setConversations((prev) => prev.filter((c) => c.conversation_id !== convId));
       if (convId === conversationId) {
         startNewConversation();
@@ -586,7 +591,7 @@ export const ChatBox: React.FC = () => {
       ? '/api/v1/office/chat/direct/stream'
       : '/api/v1/office/chat/stream';
 
-    const body: Record<string, any> = {
+    const body: Record<string, unknown> = {
       message: trimmed,
       history: historyRef.current.slice(-10),
       conversation_id: conversationId || undefined,
@@ -709,7 +714,7 @@ export const ChatBox: React.FC = () => {
                 content: d.content || 'Search complete',
                 messageType: 'skill_search_results',
                 skillData: {
-                  sessionId: d.session_id || activeSkillSessionRef.current,
+                  sessionId: d.session_id || activeSkillSessionRef.current || undefined,
                   interactionType: 'search_results',
                   payload: d.payload,
                 },
@@ -720,7 +725,7 @@ export const ChatBox: React.FC = () => {
                 content: d.prompt?.message || 'Please select products to compare',
                 messageType: 'skill_awaiting_user',
                 skillData: {
-                  sessionId: d.session_id || activeSkillSessionRef.current,
+                  sessionId: d.session_id || activeSkillSessionRef.current || undefined,
                   interactionType: 'awaiting_user',
                   prompt: d.prompt,
                 },
@@ -767,7 +772,7 @@ export const ChatBox: React.FC = () => {
       }
       setSending(false);
     }
-  }, [input, sending, addMessage, conversationId, activeContact, agents, loadConversations, updateLastMessage]);
+  }, [input, sending, addMessage, conversationId, activeContact, loadConversations, updateLastMessage]);
 
   // Skill product selection toggle
   const toggleProductSelection = useCallback((productId: string) => {
@@ -833,109 +838,6 @@ export const ChatBox: React.FC = () => {
     }
   }, [activeSkillSession, selectedProducts, skillResponding, addMessage]);
 
-  // File upload
-  const uploadFile = useCallback(async (file: File) => {
-    const ext = file.name.split('.').pop()?.toLowerCase();
-    if (!ext || !['csv', 'xlsx', 'xls'].includes(ext)) {
-      addMessage({ role: 'system', content: `Unsupported file format .${ext}. Please upload .csv or .xlsx files.` });
-      return;
-    }
-
-    setUploading(true);
-    addMessage({ role: 'system', content: `Uploading ${file.name}...` });
-
-    const formData = new FormData();
-    formData.append('file', file);
-
-    try {
-      const res = await fetch('/api/v1/office/upload', {
-        method: 'POST',
-        body: formData,
-      });
-
-      setMessages((prev) => prev.filter((m) => m.content !== `Uploading ${file.name}...`));
-
-      if (res.ok) {
-        const envelope = await res.json();
-        const data = envelope?.data;
-        const analysis = data?.analysis;
-        const rows = analysis?.total_rows ?? '?';
-        const cols = analysis?.total_columns ?? '?';
-
-        addMessage({
-          role: 'system',
-          content: `File ${file.name} uploaded successfully (${rows} rows x ${cols} cols).\nAsk an agent to process it, e.g.:\n"Analyze the uploaded file and import it into the inventory"`,
-        });
-
-        historyRef.current.push({
-          role: 'user',
-          content: `[System] User uploaded file: ${file.name}, path: ${data?.file_path}, ${rows} rows x ${cols} cols`,
-        });
-      } else {
-        const err = await res.json().catch(() => null);
-        addMessage({ role: 'system', content: `Upload failed: ${err?.detail || res.statusText}` });
-      }
-    } catch {
-      setMessages((prev) => prev.filter((m) => m.content !== `Uploading ${file.name}...`));
-      addMessage({ role: 'system', content: 'Upload failed: Network error' });
-    } finally {
-      setUploading(false);
-    }
-  }, [addMessage]);
-
-
-  const triggerFileDialog = useCallback(() => {
-    if (uploading || sending) return;
-    const input = document.createElement('input');
-    input.type = 'file';
-    input.accept = '.csv,.xlsx,.xls';
-    input.style.display = 'none';
-    document.body.appendChild(input);
-    input.onchange = () => {
-      const file = input.files?.[0];
-      if (file) uploadFile(file);
-      document.body.removeChild(input);
-    };
-    input.click();
-  }, [uploading, sending, uploadFile]);
-
-  // 拖拽上传
-  const dragCounter = useRef(0);
-
-  const handleDragEnter = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounter.current++;
-    if (e.dataTransfer.types.includes('Files')) {
-      setDragging(true);
-    }
-  }, []);
-
-  const handleDragLeave = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    dragCounter.current--;
-    if (dragCounter.current === 0) {
-      setDragging(false);
-    }
-  }, []);
-
-  const handleDragOver = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-  }, []);
-
-  const handleDrop = useCallback((e: React.DragEvent) => {
-    e.preventDefault();
-    e.stopPropagation();
-    setDragging(false);
-    dragCounter.current = 0;
-
-    const file = e.dataTransfer.files?.[0];
-    if (file) uploadFile(file);
-  }, [uploadFile]);
-
-  // 宽度拖拽调整
   const handleResizeStart = useCallback((e: React.MouseEvent) => {
     e.preventDefault();
     setResizing(true);
@@ -1015,10 +917,6 @@ export const ChatBox: React.FC = () => {
   return (
     <div
       style={{ ...styles.container, width: panelWidth }}
-      onDragEnter={handleDragEnter}
-      onDragLeave={handleDragLeave}
-      onDragOver={handleDragOver}
-      onDrop={handleDrop}
     >
       {/* 左侧拖拽调整宽度手柄 */}
       <div
@@ -1029,16 +927,6 @@ export const ChatBox: React.FC = () => {
         onMouseDown={handleResizeStart}
       />
 
-      {/* 拖拽上传遮罩 */}
-      {dragging && (
-        <div style={styles.dropOverlay}>
-          <div style={styles.dropIcon}>📂</div>
-          <div style={styles.dropText}>Release to upload file</div>
-          <div style={styles.dropHint}>Supports .csv / .xlsx / .xls</div>
-        </div>
-      )}
-
-      {/* ===== 左右分栏布局 ===== */}
       <div style={styles.mainLayout}>
         {/* 左侧联系人列表 */}
         <ChatContactList
@@ -1218,11 +1106,11 @@ export const ChatBox: React.FC = () => {
                         <div style={skillStyles.resultsHeader}>
                           {msg.content}
                         </div>
-                        {Object.entries(msg.skillData.payload.results as Record<string, any[]>).map(
+                        {Object.entries(msg.skillData.payload.results as Record<string, ProductResult[]>).map(
                           ([platform, products]) => (
                             <div key={platform} style={skillStyles.platformGroup}>
                               <div style={skillStyles.platformLabel}>{platform}</div>
-                              {products.map((p: any) => {
+                              {products.map((p: ProductResult) => {
                                 const isSelected = selectedProducts.includes(p.product_id);
                                 return (
                                   <div
@@ -1378,18 +1266,7 @@ export const ChatBox: React.FC = () => {
 
           {/* 输入区 */}
           <div style={styles.inputArea}>
-            <button
-              type="button"
-              title="Upload CSV / Excel file (or drag and drop into chat)"
-              onClick={triggerFileDialog}
-              disabled={uploading || sending}
-              style={{
-                ...styles.uploadBtn,
-                opacity: (uploading || sending) ? 0.5 : 1,
-              }}
-            >
-              {uploading ? '⏳' : '📎'}
-            </button>
+
             <input
               ref={inputRef}
               value={input}

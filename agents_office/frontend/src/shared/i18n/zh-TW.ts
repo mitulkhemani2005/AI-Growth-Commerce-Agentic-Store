@@ -86,7 +86,7 @@ export const zhTW: Record<string, string> = {
   'room.datacenter': '資料中心',
 
   // ========== 內建 Agent ==========
-  'builtin.dispatcher': '調度員',
+  'builtin.dispatcher': 'Dispatcher Agent',
   'builtin.dispatcher.role': '任務分配與調度',
   'builtin.assistant': '助理',
   'builtin.assistant.role': '通用工作助理',

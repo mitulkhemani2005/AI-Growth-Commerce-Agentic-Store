@@ -11,23 +11,41 @@ const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
 // This prevents React StrictMode, concurrent polls, and component remounts from
 // hammering the backend with duplicate requests.
 const _inFlight = new Map();
+const NOVA_CHAT_SESSION = 'X-Nova-Chat-Session';
+const NOVA_CHAT_KEY = 'novaChatSession:';
+
+export const novaChatSessionKey = userId => NOVA_CHAT_KEY + userId;
+
+// A fresh document starts a new chat even if the browser copied tab storage.
+if (typeof window !== 'undefined' && performance.getEntriesByType('navigation')[0]?.type !== 'reload') {
+  for (const key of Object.keys(sessionStorage)) {
+    if (key.startsWith(NOVA_CHAT_KEY)) sessionStorage.removeItem(key);
+  }
+}
+
+function novaChatHeaders(sessionId) {
+  return sessionId ? { [NOVA_CHAT_SESSION]: sessionId } : {};
+}
 
 async function apiRequest(endpoint, options = {}) {
   const url = `${API_BASE}${endpoint}`;
   const method = (options.method || 'GET').toUpperCase();
 
+  const owner = endpoint.startsWith('/api/admin') || endpoint.startsWith('/api/v1/office');
+  const token = typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem(owner ? 'novaAdminToken' : 'novaCustomerToken');
+  const cacheKey = JSON.stringify([url, token, options.headers?.[NOVA_CHAT_SESSION]]);
   // Dedup only idempotent GET requests
-  if (method === 'GET' && _inFlight.has(url)) {
-    return _inFlight.get(url);
+  if (method === 'GET' && _inFlight.has(cacheKey)) {
+    return _inFlight.get(cacheKey);
   }
 
   const config = {
     ...options,
-    signal: options.signal || AbortSignal.timeout(/chat|generate-summary|ceo\/discussion|salaries\/negotiate|runtime\/retry/.test(endpoint) ? 120000 : 15000),
+    signal: options.signal || AbortSignal.timeout(/chat|generate-summary|ceo\/discussion|salaries\/negotiate|runtime\/retry|reset-store/.test(endpoint) ? 120000 : 15000),
     headers: {
       'Content-Type': 'application/json',
-      ...(typeof sessionStorage !== 'undefined' && sessionStorage.getItem('novaAdminToken')
-        ? { Authorization: `Bearer ${sessionStorage.getItem('novaAdminToken')}` } : {}),
+      ...(token
+        ? { Authorization: `Bearer ${token}` } : {}),
       ...options.headers
     }
   };
@@ -51,14 +69,16 @@ async function apiRequest(endpoint, options = {}) {
       }
 
       if (!res.ok) {
-        if (res.status === 401 && typeof window !== 'undefined') {
+        if (owner && res.status === 401 && typeof window !== 'undefined') {
           window.dispatchEvent(new Event('nova:owner-access-required'));
         }
         const detail = data?.detail || data?.error || data?.message;
         const errorMsg = Array.isArray(detail)
           ? detail.map(error => `${error.loc?.slice(1).join('.') || 'Request'}: ${error.msg}`).join('; ')
           : typeof detail === 'string' ? detail : `Request failed (${res.status})`;
-        throw new Error(errorMsg);
+        const error = new Error(errorMsg);
+        error.status = res.status;
+        throw error;
       }
       return data;
     } catch (err) {
@@ -67,13 +87,13 @@ async function apiRequest(endpoint, options = {}) {
     } finally {
       // Clean up dedup cache after request settles
       if (method === 'GET') {
-        _inFlight.delete(url);
+        _inFlight.delete(cacheKey);
       }
     }
   })();
 
   if (method === 'GET') {
-    _inFlight.set(url, promise);
+    _inFlight.set(cacheKey, promise);
   }
 
   return promise;
@@ -81,11 +101,21 @@ async function apiRequest(endpoint, options = {}) {
 
 
 export const api = {
+  systemOverview: days => apiRequest('/api/system/overview?days=' + days),
+  switchAgent: (key,enabled) => apiRequest('/api/admin/agents/' + encodeURIComponent(key) + '/enabled', {method:'PUT',body:{enabled}}),
+  getSession: () => apiRequest('/api/user'),
+  reconcilePayment: (ref,user) => apiRequest('/api/payment/reconcile/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user),{method:'POST'}),
+  pendingCheckout: user => apiRequest('/api/payment/pending?user_id='+encodeURIComponent(user)),
+  checkoutStatus: (ref,user) => apiRequest('/api/payment/status/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user)),
+  releaseCheckout: (ref,user) => apiRequest('/api/payment/release/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user),{method:'POST'}),
   getHealth: () => apiRequest('/api/health'),
+  getJobs: () => apiRequest('/api/admin/jobs'),
+  retryJob: id => apiRequest('/api/admin/jobs/' + encodeURIComponent(id) + '/retry', {method:'POST'}),
   getRuntime: () => apiRequest('/api/admin/runtime'),
   retryRuntime: () => apiRequest('/api/admin/runtime/retry', { method: 'POST' }),
   // --- USER & CATALOG ---
   getUserProfile: (userId = 'user_alex') => apiRequest(`/api/user?user_id=${encodeURIComponent(userId)}`),
+  getOwnerInventory: () => apiRequest("/api/admin/inventory"),
   getInventory: (params = {}) => {
     const query = new URLSearchParams(params).toString();
     return apiRequest(`/api/inventory${query ? `?${query}` : ''}`);
@@ -112,18 +142,25 @@ export const api = {
     apiRequest(userId ? `/api/orders?user_id=${encodeURIComponent(userId)}` : '/api/orders'),
   getOrderDetails: (orderId) => apiRequest(`/api/orders/${orderId}`),
   // --- NOVA AI COPILOT ---
-  chatWithNova: (prompt, userId = 'user_alex', conversationHistory = null) =>
+  chatHistory: (userId, clear = false, sessionId) => apiRequest(
+    userId ? '/api/chat/history?user_id=' + encodeURIComponent(userId) : '/api/admin/chat/history',
+    { method: clear ? 'DELETE' : 'GET', headers: novaChatHeaders(sessionId), keepalive: clear && Boolean(sessionId) }
+  ),
+  chatWithNova: (prompt, userId = 'user_alex', sessionId) =>
     apiRequest('/api/chat', {
       method: 'POST',
-      body: { prompt, user_id: userId, conversation_history: conversationHistory }
+      headers: novaChatHeaders(sessionId),
+      body: { prompt, user_id: userId }
     }),
 
   // --- RAZORPAY & AP2 ---
+  ap2Quote: (user_id, shipping_address, public_key) =>
+    apiRequest('/api/payment/ap2/quote', {method:'POST', body:{user_id, shipping_address, public_key}}),
   getPaymentConfig: () => apiRequest('/api/payment/config'),
-  createRazorpayOrder: (userId = 'user_alex', currency = 'INR') =>
+  createRazorpayOrder: (userId = 'user_alex', currency = 'INR', key = crypto.randomUUID(), address = '', approval = {}) =>
     apiRequest('/api/payment/create-order', {
-      method: 'POST',
-      body: { user_id: userId, currency }
+      method: 'POST', headers: { 'Idempotency-Key': key },
+      body: { user_id: userId, currency, shipping_address: address, ...approval }
     }),
   verifyRazorpayPayment: (payload) =>
     apiRequest('/api/payment/verify', {
@@ -181,11 +218,15 @@ export const api = {
       method: 'POST',
       body: { agent_name: agentName, actor }
     }),
-  updateAgentSalary: (agentName, newSalary, status = 'Agreed') =>
+  updateAgentSalary: (agentName, newSalary, offerId) =>
     apiRequest('/api/admin/salaries/update', {
       method: 'POST',
-      body: { agent_name: agentName, new_salary: newSalary, status }
+      body: { agent_name: agentName, new_salary: newSalary, offer_id: offerId }
     }),
+
+  updateRestockPolicy: (minimum, maximum) => apiRequest('/api/admin/inventory/restock-policy', {
+    method: 'PUT', body: { minimum, maximum }
+  }),
 
   // AI Autonomous Shoppers
   getAIBuyers: () => apiRequest('/api/admin/buyers'),
@@ -238,8 +279,8 @@ export const api = {
       body: { status, tracking_number: trackingNumber, notes }
     }),
   // Refunds
-  refundOrder: (orderId, reason = 'Customer Request') =>
-    apiRequest(`/api/orders/${encodeURIComponent(orderId)}/refund?reason=${encodeURIComponent(reason)}`, {
+  refundOrder: (orderId, reason, userId) =>
+    apiRequest(`/api/orders/${encodeURIComponent(orderId)}/refund?user_id=${encodeURIComponent(userId)}&reason=${encodeURIComponent(reason)}`, {
       method: 'POST'
     }),
   adminCancelOrder: (orderId, reason = 'Customer Request', forceOverride = false) =>

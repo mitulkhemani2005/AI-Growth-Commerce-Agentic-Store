@@ -5,6 +5,7 @@ backend.transactions; file locks alone cannot make a read/modify/write atomic.
 """
 
 import asyncio
+from backend import database
 import copy
 import json
 import os
@@ -35,10 +36,15 @@ def _replace_snapshot(source: str, destination: str) -> None:
             time.sleep(min(0.01 * (2 ** attempt), 0.25))
 
 
+from backend.agent_directory import normalize_records
+
+
 class AsyncJSONStore:
     def __init__(self, file_path: str, default_factory: Callable = list):
         self.file_path = os.path.abspath(file_path)
         self.default_factory = default_factory
+        self.key = database.source(self.file_path)
+        self.document = os.path.splitext(os.path.basename(self.file_path))[0]
         self._cache = None
         self._stamp = None
         with _registry_lock:
@@ -52,6 +58,8 @@ class AsyncJSONStore:
             return None
 
     def get(self) -> Any:
+        if self.key:
+            return normalize_records(self.document, database.read(self.key, self.default_factory))
         with self._lock:
             stamp = self._file_stamp()
             if self._cache is None or stamp != self._stamp:
@@ -63,9 +71,12 @@ class AsyncJSONStore:
                         data = json.load(source)
                 self._cache = copy.deepcopy(data)
                 self._stamp = stamp
-            return copy.deepcopy(self._cache)
+            return normalize_records(self.document, copy.deepcopy(self._cache))
 
     def set(self, data: Any) -> None:
+        if self.key:
+            database.write(self.key, data)
+            return
         with self._lock:
             snapshot = copy.deepcopy(data)
             os.makedirs(os.path.dirname(self.file_path), exist_ok=True)
@@ -92,6 +103,11 @@ class AsyncJSONStore:
             self._stamp = None
 
     def mutate(self, mutate_fn: Callable[[Any], Any]) -> Any:
+        if self.key:
+            with database.transaction():
+                result = mutate_fn(self.get())
+                self.set(result)
+                return copy.deepcopy(result)
         with self._lock:
             result = mutate_fn(self.get())
             self.set(result)

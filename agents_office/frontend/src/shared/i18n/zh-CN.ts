@@ -86,7 +86,7 @@ export const zhCN: Record<string, string> = {
   'room.datacenter': '数据中心',
 
   // ========== 内置 Agent ==========
-  'builtin.dispatcher': '调度员',
+  'builtin.dispatcher': 'Dispatcher Agent',
   'builtin.dispatcher.role': '任务分配与调度',
   'builtin.assistant': '助理',
   'builtin.assistant.role': '通用工作助理',

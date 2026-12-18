@@ -1,4 +1,4 @@
-"""AgentsOffice 容器层数据操作 -- 100% JSON-Based Pure Storage (无 SQLite / 无 SQL 数据库)。"""
+"""Office conversations, products and settings use the shared Nova store."""
 from __future__ import annotations
 
 import json
@@ -8,8 +8,12 @@ from datetime import datetime, timezone
 from typing import Any, Dict, List, Optional
 
 from app.models import now_iso
+from backend.async_store import AsyncJSONStore
+from backend.agent_directory import AGENTS
+from backend.config import DATA_DIR as RUNTIME_DIR
+from backend.transactions import serialized
 
-DATA_DIR = os.path.abspath(os.environ.get("NOVA_DATA_DIR", os.path.join(os.path.dirname(__file__), "..", "..", "..", "data")))
+DATA_DIR = str(RUNTIME_DIR)
 JSON_FILE = os.path.join(DATA_DIR, "agents_office.json")
 INVENTORY_FILE = os.path.join(DATA_DIR, "inventory.json")
 
@@ -26,7 +30,7 @@ def _dt_to_iso(val: Any) -> str:
 
 
 class OfficeStore:
-    """100% 纯 JSON 数据存储 -- 管理 agents, skills, costs, conversations, tasks。"""
+    """Manage Office agent definitions, conversations, tasks and usage."""
 
     def __init__(self, database_url: Optional[str] = None) -> None:
         self.file_path = JSON_FILE
@@ -38,14 +42,14 @@ class OfficeStore:
         return [
             {
                 "agent_id": "agt_ceo",
-                "name": "CEO Agent",
+                "name": "CEO",
                 "slug": "ceo",
                 "description": "Chief Executive Officer — Fleet Commander & Store Strategist",
                 "agent_type": "executive",
                 "status": "idle",
-                "model_config": {"model_name": "ollama/qwen2.5:7b"},
+                "model_config": {"model_name": "ollama/qwen3:0.6b"},
                 "metadata": {
-                    "display_name": "CEO Agent",
+                    "display_name": "CEO",
                     "role": "Fleet Commander & Store Strategist",
                     "color": "#ef4444",
                     "room_id": "manager",
@@ -60,12 +64,12 @@ class OfficeStore:
             },
             {
                 "agent_id": "agt_price",
-                "name": "Price Manager Agent",
+                "name": "Price Manager",
                 "slug": "price_manager",
                 "description": "Head of Dynamic Pricing & Margin Optimization",
                 "agent_type": "pricing",
                 "status": "idle",
-                "model_config": {"model_name": "ollama/qwen2.5:7b"},
+                "model_config": {"model_name": "ollama/qwen3:0.6b"},
                 "metadata": {
                     "display_name": "Price Manager",
                     "role": "Head of Dynamic Pricing & Margins",
@@ -82,12 +86,12 @@ class OfficeStore:
             },
             {
                 "agent_id": "agt_inventory",
-                "name": "Inventory Manager Agent",
+                "name": "Inventory Manager",
                 "slug": "inventory_manager",
                 "description": "Warehouse Logistics & Stock Velocity Specialist",
                 "agent_type": "logistics",
                 "status": "idle",
-                "model_config": {"model_name": "ollama/qwen2.5:7b"},
+                "model_config": {"model_name": "ollama/qwen3:0.6b"},
                 "metadata": {
                     "display_name": "Inventory Manager",
                     "role": "Warehouse Logistics & Restocking",
@@ -104,12 +108,12 @@ class OfficeStore:
             },
             {
                 "agent_id": "agt_order",
-                "name": "Order Management Agent",
+                "name": "Order Manager",
                 "slug": "order_manager",
                 "description": "Order Lifecycle & SLA Governance Director",
                 "agent_type": "operations",
                 "status": "idle",
-                "model_config": {"model_name": "ollama/qwen2.5:7b"},
+                "model_config": {"model_name": "ollama/qwen3:0.6b"},
                 "metadata": {
                     "display_name": "Order Manager",
                     "role": "Order Lifecycle & SLA Governance",
@@ -126,12 +130,12 @@ class OfficeStore:
             },
             {
                 "agent_id": "agt_finance",
-                "name": "Finance Manager Agent",
+                "name": "Finance Manager",
                 "slug": "finance_manager",
                 "description": "Chief Financial Officer & Sole Payment Authority",
                 "agent_type": "finance",
                 "status": "idle",
-                "model_config": {"model_name": "ollama/qwen2.5:7b"},
+                "model_config": {"model_name": "ollama/qwen3:0.6b"},
                 "metadata": {
                     "display_name": "Finance Manager",
                     "role": "Chief Financial Officer & Refunds",
@@ -153,7 +157,7 @@ class OfficeStore:
                 "description": "Express Fulfillment & Tracking Controller",
                 "agent_type": "dispatcher",
                 "status": "idle",
-                "model_config": {"model_name": "ollama/qwen2.5:7b"},
+                "model_config": {"model_name": "ollama/qwen3:0.6b"},
                 "metadata": {
                     "display_name": "Dispatcher Agent",
                     "role": "Express Fulfillment & Intent Router",
@@ -170,14 +174,14 @@ class OfficeStore:
             },
             {
                 "agent_id": "agt_review",
-                "name": "Review and Feedback Manager",
+                "name": "Review and Feedback",
                 "slug": "review_manager",
                 "description": "Customer Sentiment & AI Feedback Lead",
                 "agent_type": "reviews",
                 "status": "idle",
-                "model_config": {"model_name": "ollama/qwen2.5:7b"},
+                "model_config": {"model_name": "ollama/qwen3:0.6b"},
                 "metadata": {
-                    "display_name": "Review Manager",
+                    "display_name": "Review and Feedback",
                     "role": "Customer Sentiment & Reviews Lead",
                     "color": "#ec4899",
                     "room_id": "meeting",
@@ -192,43 +196,31 @@ class OfficeStore:
             },
         ]
 
+    @serialized
     def _load_or_seed(self) -> Dict[str, Any]:
-        with _store_lock:
-            data = None
-            if os.path.exists(self.file_path):
-                try:
-                    with open(self.file_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                except Exception:
-                    data = None
-
-            if not data or not isinstance(data, dict) or not data.get("agents"):
-                data = {
-                    "agents": self._get_default_agents(),
-                    "skills": [],
-                    "agent_skills": [],
-                    "costs": [],
-                    "conversations": [],
-                    "messages": [],
-                    "tasks": [],
-                    "events": [],
-                }
-                self._save(data)
-            return data
+        data = AsyncJSONStore(self.file_path, dict).get()
+        if not isinstance(data, dict):
+            raise ValueError("Invalid Office store")
+        if not data:
+            data = {"agents": self._get_default_agents(), "skills": [], "agent_skills": [],
+                    "costs": [], "conversations": [], "messages": [], "tasks": [], "events": []}
+            self._save(data)
+        for agent in data.get("agents", []):
+            identity = AGENTS.get(agent.get("slug"))
+            if identity:
+                name, responsibility = identity
+                agent.update(name=name, description=responsibility)
+                agent.setdefault("metadata", {}).update(display_name=name, role=responsibility)
+            config = agent.setdefault("model_config", {})
+            config.pop("api_base", None)
+            config.pop("api_key", None)
+            config["model_name"] = "ollama/" + os.getenv("OLLAMA_MODEL", "qwen3:0.6b")
+        return data
 
     def _save(self, data: Dict[str, Any]) -> None:
-        with _store_lock:
-            try:
-                with open(self.file_path, "w", encoding="utf-8") as f:
-                    json.dump(data, f, indent=2, ensure_ascii=False)
-            except Exception as e:
-                import logging
-                logging.getLogger(__name__).error(f"Error saving agents_office.json: {e}")
+        AsyncJSONStore(self.file_path, dict).set(data)
 
-    # ================================================================
-    # Agent CRUD
-    # ================================================================
-
+    @serialized
     def create_agent(self, agent_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         db = self._load_or_seed()
         now = datetime.now(timezone.utc).isoformat()
@@ -270,6 +262,7 @@ class OfficeStore:
                 return a
         return None
 
+    @serialized
     def update_agent(self, agent_id: str, data: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         db = self._load_or_seed()
         for a in db.get("agents", []):
@@ -289,6 +282,7 @@ class OfficeStore:
                 return a
         return None
 
+    @serialized
     def update_agent_status(
         self,
         agent_id: str,
@@ -317,6 +311,13 @@ class OfficeStore:
         res["total_cost"] = 0.0
         return res
 
+    def get_agent_model_configs(self):
+        return self.get_all_agent_configs()
+
+    def get_active_agent_definitions(self):
+        return [{**config, "slug": slug} for slug, config in self.get_all_agent_configs().items()
+                if config.get("active", True)]
+
     def get_all_agent_configs(self) -> Dict[str, Any]:
         db = self._load_or_seed()
         configs = {}
@@ -326,7 +327,7 @@ class OfficeStore:
                 m_cfg = a.get("model_config") or {}
                 meta = a.get("metadata") or {}
                 configs[slug] = {
-                    "model_name": m_cfg.get("model_name", "ollama/qwen2.5:7b"),
+                    "model_name": m_cfg.get("model_name", "ollama/qwen3:0.6b"),
                     "temperature": m_cfg.get("temperature", 0.7),
                     "max_tokens": m_cfg.get("max_tokens", 2048),
                     "api_base": m_cfg.get("api_base"),
@@ -339,6 +340,7 @@ class OfficeStore:
                 }
         return configs
 
+    @serialized
     def update_agent_config_by_slug(self, slug: str, config: Dict[str, Any]) -> Optional[Dict[str, Any]]:
         db = self._load_or_seed()
         for a in db.get("agents", []):
@@ -376,6 +378,7 @@ class OfficeStore:
     # Skills, Costs, Conversations, Tasks, Query
     # ================================================================
 
+    @serialized
     def create_skill(self, skill_id: str, data: Dict[str, Any]) -> Dict[str, Any]:
         db = self._load_or_seed()
         skill = {"skill_id": skill_id, **data, "created_at": now_iso()}
@@ -390,18 +393,21 @@ class OfficeStore:
             skills = [s for s in skills if s.get("skill_type") == skill_type]
         return skills
 
+    @serialized
     def bind_skill(self, agent_id: str, skill_id: str, config: Dict[str, Any] = {}) -> bool:
         db = self._load_or_seed()
         db.setdefault("agent_skills", []).append({"agent_id": agent_id, "skill_id": skill_id, "config": config})
         self._save(db)
         return True
 
+    @serialized
     def unbind_skill(self, agent_id: str, skill_id: str) -> bool:
         db = self._load_or_seed()
         db["agent_skills"] = [bs for bs in db.get("agent_skills", []) if not (bs.get("agent_id") == agent_id and bs.get("skill_id") == skill_id)]
         self._save(db)
         return True
 
+    @serialized
     def record_cost(self, agent_id: str, model_name: str, input_tokens: int, output_tokens: int, total_cost: float = 0.0, **kwargs: Any) -> Dict[str, Any]:
         db = self._load_or_seed()
         cost_entry = {
@@ -440,17 +446,19 @@ class OfficeStore:
             "agents": costs,
         }
 
-    def list_conversations(self, limit: int = 30) -> List[Dict[str, Any]]:
+    def list_conversations(self, limit: int = 30, offset: int = 0) -> List[Dict[str, Any]]:
         db = self._load_or_seed()
-        return db.get("conversations", [])[:limit]
+        return db.get("conversations", [])[offset:offset+limit]
 
-    def create_conversation(self, conv_id: str, title: str, metadata: Dict[str, Any] = {}) -> Dict[str, Any]:
+    @serialized
+    def create_conversation(self, conv_id: str, title: str = "New conversation", metadata: Dict[str, Any] = {}) -> Dict[str, Any]:
         db = self._load_or_seed()
         conv = {"conversation_id": conv_id, "title": title, "metadata": metadata, "created_at": now_iso()}
         db.setdefault("conversations", []).insert(0, conv)
         self._save(db)
         return conv
 
+    @serialized
     def add_message(self, msg_id: str, conversation_id: str, role: str, content: str, agent_id: Optional[str] = None) -> Dict[str, Any]:
         db = self._load_or_seed()
         msg = {
@@ -464,6 +472,74 @@ class OfficeStore:
         db.setdefault("messages", []).append(msg)
         self._save(db)
         return msg
+
+    @serialized
+    def add_chat_message(self, conversation_id, role, content, **extra):
+        from app.models import make_id
+        from backend.guardrails import scrub
+        db = self._load_or_seed()
+        now = now_iso()
+        row = {"message_id": make_id("msg"), "conversation_id": conversation_id, "role": role,
+               "content": scrub(content)[:4000], "created_at": now, **scrub(extra)}
+        conv = next((c for c in db["conversations"] if c["conversation_id"] == conversation_id), None)
+        if conv is None:
+            raise ValueError("Unknown conversation")
+        conv.update(updated_at=now, message_count=conv.get("message_count", 0)+1, last_message=row["content"][:120])
+        db["messages"] = [*db.get("messages", []), row][-3000:]
+        self._save(db)
+        return row
+
+    def get_conversation_messages(self, conversation_id):
+        db = self._load_or_seed()
+        conv = next((c for c in db["conversations"] if c["conversation_id"] == conversation_id), None)
+        if not conv:
+            return None
+        return {**conv, "messages": [m for m in db["messages"] if m["conversation_id"] == conversation_id]}
+
+    @serialized
+    def update_conversation(self, conversation_id, updates):
+        db = self._load_or_seed()
+        for c in db["conversations"]:
+            if c["conversation_id"] == conversation_id:
+                c.update(**updates, updated_at=now_iso())
+                self._save(db)
+                return c
+
+    @serialized
+    def delete_conversation(self, conversation_id):
+        db = self._load_or_seed()
+        before = len(db["conversations"])
+        for bucket in ("conversations", "messages"):
+            db[bucket] = [r for r in db[bucket] if r["conversation_id"] != conversation_id]
+        self._save(db)
+        return before != len(db["conversations"])
+
+    def cost_summary(self):
+        return self.get_cost_summary()
+
+    def costs_by_agent(self, **filters):
+        return self.get_costs("agent_id", filters)
+
+    def costs_by_model(self, **filters):
+        return self.get_costs("model_name", filters)
+
+    def get_costs(self, key, filters):
+        result = {}
+        for row in self._load_or_seed().get("costs", []):
+            stamp = row.get("created_at", "")
+            if filters.get("start") and stamp < filters["start"].isoformat():
+                continue
+            if filters.get("end") and stamp > filters["end"].isoformat():
+                continue
+            group = row.get(key, "unknown")
+            info = result.setdefault(group, {key: group, "total_cost": 0, "total_tokens": 0, "calls": 0})
+            info["total_cost"] += row.get("total_cost", 0)
+            info["total_tokens"] += row.get("input_tokens", 0) + row.get("output_tokens", 0)
+            info["calls"] += 1
+        return list(result.values())
+
+    def get_task_detail(self, task_id):
+        return next((t for t in self.list_tasks() if t.get("task_id") == task_id), None)
 
     def list_messages(self, conversation_id: str) -> List[Dict[str, Any]]:
         db = self._load_or_seed()
@@ -479,7 +555,7 @@ class OfficeStore:
 
     def list_models(self) -> List[Dict[str, Any]]:
         return [
-            {"model_name": "ollama/qwen2.5:7b", "provider": "ollama", "input_price": 0.0, "output_price": 0.0},
+            {"model_name": "ollama/qwen3:0.6b", "provider": "ollama", "input_price": 0.0, "output_price": 0.0},
         ]
 
     def _product_store(self):
@@ -487,6 +563,7 @@ class OfficeStore:
         from backend.async_store import AsyncJSONStore
         return AsyncJSONStore(os.path.join(DATA_DIR, "office_products.json"), list)
 
+    @serialized
     def save_products(self, products: List[Dict[str, Any]], source: str, batch_id: str) -> List[Dict[str, Any]]:
         records = [{**product, "source": source, "batch_id": batch_id, "updated_at": now_iso()}
                    for product in products]
@@ -514,15 +591,9 @@ class OfficeStore:
         return len(self.list_products(platform=platform, category=category, keyword=keyword, limit=None))
 
     def execute_query(self, query: str) -> Dict[str, Any]:
-        """Read directly from data/inventory.json for data manager queries without SQL."""
-        if os.path.exists(INVENTORY_FILE):
-            try:
-                with open(INVENTORY_FILE, "r", encoding="utf-8") as f:
-                    inv = json.load(f)
-                return {"success": True, "rows": inv, "count": len(inv)}
-            except Exception as e:
-                return {"success": False, "error": str(e)}
-        return {"success": True, "rows": [], "count": 0}
+        from backend.inventory_manager import inventory_manager
+        rows = inventory_manager.get_all_products()
+        return {"success": True, "rows": rows, "count": len(rows)}
 
 
 def _create_office_store() -> OfficeStore:

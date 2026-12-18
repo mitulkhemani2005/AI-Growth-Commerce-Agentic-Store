@@ -1,4 +1,6 @@
 import asyncio
+from backend.access import buyer_mode
+from backend.agent_directory import AGENTS
 import os
 import time
 from datetime import datetime, timezone
@@ -33,7 +35,11 @@ def format_interval_human(seconds: int) -> str:
 class BackgroundAgentWorker:
     def __init__(self):
         self._running = False
+        self.resetting = False
+        self.reset_requested = asyncio.Event()
         self._task = None
+        self._cycles: dict[str, asyncio.Task] = {}
+        self._last_recovery_at = 0.0
         self._agent_locks: Dict[str, asyncio.Lock] = {}
         self.tick_sleep_seconds = 1  # Evaluation loop tick every 1 second
 
@@ -52,7 +58,7 @@ class BackgroundAgentWorker:
                 "description": "Packages confirmed orders, assigns tracking numbers (TRK-XXXXX), and dispatches logistics in real time."
             },
             "inventory_manager": {
-                "name": "Inventory Manager Agent",
+                "name": "Inventory Manager",
                 "status": "RUNNING 24/7",
                 "enabled": True,
                 "interval_seconds": int(os.environ.get("INVENTORY_AGENT_INTERVAL_SECONDS", "20")),
@@ -64,7 +70,7 @@ class BackgroundAgentWorker:
                 "description": "Audits warehouse stock, restocks SKUs below threshold, signals high-demand to Price Manager, reports low-stock to CEO."
             },
             "finance_manager": {
-                "name": "Finance Manager Agent",
+                "name": "Finance Manager",
                 "status": "RUNNING 24/7",
                 "enabled": True,
                 "interval_seconds": int(os.environ.get("FINANCE_AGENT_INTERVAL_SECONDS", "30")),
@@ -76,7 +82,7 @@ class BackgroundAgentWorker:
                 "description": "Monitors financial health (revenue, GMV, refund rate). Auto-approves refunds ≤24h & not Shipped/Delivered. Reports P&L to CEO."
             },
             "price_manager": {
-                "name": "Price Manager Agent",
+                "name": "Price Manager",
                 "status": "RUNNING 24/7",
                 "enabled": True,
                 "interval_seconds": int(os.environ.get("PRICE_AGENT_INTERVAL_SECONDS", "20")),
@@ -88,7 +94,7 @@ class BackgroundAgentWorker:
                 "description": "Autonomously optimizes selling prices based on demand signals, inventory levels, and strict owner BASE_PRICE floors."
             },
             "order_manager": {
-                "name": "Order Management Agent",
+                "name": "Order Manager",
                 "status": "RUNNING 24/7",
                 "enabled": True,
                 "interval_seconds": int(os.environ.get("ORDER_AGENT_INTERVAL_SECONDS", "20")),
@@ -100,7 +106,7 @@ class BackgroundAgentWorker:
                 "description": "Monitors SLA adherence, audits order lifecycle states (Pending→Delivered), receives dispatch reports from Inventory Manager."
             },
             "review_manager": {
-                "name": "Review & Feedback Agent",
+                "name": "Review and Feedback",
                 "status": "RUNNING 24/7",
                 "enabled": True,
                 "interval_seconds": int(os.environ.get("REVIEW_AGENT_INTERVAL_SECONDS", "35")),
@@ -112,7 +118,7 @@ class BackgroundAgentWorker:
                 "description": "Analyzes customer sentiment via Ollama LLM; auto-updates product listings with AI review summaries; alerts CEO on low-rated products."
             },
             "ceo": {
-                "name": "CEO Agent",
+                "name": "CEO",
                 "status": "RUNNING 24/7",
                 "enabled": True,
                 "interval_seconds": int(os.environ.get("CEO_AGENT_INTERVAL_SECONDS", "25")),
@@ -124,25 +130,28 @@ class BackgroundAgentWorker:
                 "description": "Head of all agents. Oversees fleet discipline, processes inter-agent messages, makes strategic decisions, issues directives, and reports to Owner."
             },
             "buyer_agents": {
-                "name": "5 AI Autonomous Shoppers Fleet",
+                "name": "AI shoppers",
                 "status": "RUNNING 24/7",
-                "enabled": str(os.environ.get("BUYER_SIMULATION_ENABLED", "true")).lower() == "true",
+                "enabled": buyer_mode() != "unavailable" and str(os.environ.get("BUYER_SIMULATION_ENABLED", "true")).lower() == "true",
                 "interval_seconds": 1,
                 "effective_interval": 1,
                 "last_run": None,
                 "last_run_ts": 0.0,
                 "actions_count": 0,
                 "icon": "shopping-cart",
-                "description": "5 AI shoppers (Alex, Sophia, David, Elena, Marcus) autonomously browse catalog, checkout via AP2, post verified reviews, and test return policies with staggered 5-minute random timing."
+                "description": "Five personas exercise catalog shopping and returns in the configured simulation."
             }
         }
+
+        for key, (name, description) in AGENTS.items():
+            self.agent_states[key].update(name=name, description=description)
 
     def start(self):
         """Starts the 24/7 background worker async task."""
         if self._running:
             return
         self._running = True
-        log_agent_action("Nova Runtime", "Fleet started", "Seven specialist agents and the configured buyer simulation are scheduled.")
+        log_agent_action("Nova Runtime", "Fleet started", "Specialist agents are scheduled. Buyer simulation follows the payment profile.")
         try:
             loop = asyncio.get_running_loop()
             self._task = loop.create_task(self._run_loop())
@@ -151,37 +160,45 @@ class BackgroundAgentWorker:
             # explicit prevents a deceptive "RUNNING" UI state in scripts.
             self._running = False
             raise RuntimeError("BackgroundAgentWorker.start() requires a running asyncio loop")
-        print("[24/7 Background Workers] Autonomous AI Agent Fleet & 5 AI Shoppers running 24/7!", flush=True)
+        print("[24/7 Background Workers] Agent fleet started.", flush=True)
 
     def stop(self):
         self._running = False
         if self._task:
             self._task.cancel()
 
+        for task in self._cycles.values():
+            task.cancel()
+
     async def _run_loop(self):
         # Initial brief warm-up
         await asyncio.sleep(1)
         while self._running:
             try:
-                await self.check_and_run_due_agents()
+                await self.check_and_run_due_agents(wait=False)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 print(f"[24/7 Background Worker Loop Error]: {e}", flush=True)
             await asyncio.sleep(self.tick_sleep_seconds)
 
-    async def check_and_run_due_agents(self) -> Dict[str, Any]:
+    async def check_and_run_due_agents(self, *, wait=True) -> Dict[str, Any]:
         """
         Periodically checks each agent's schedule and triggers execution
         with organic randomness and event-driven responsiveness.
         """
+        if self.resetting:
+            return {}
         import random
         from backend.buyer_agents import buyer_agents_fleet
         # Recover after a server/process interruption before dispatching fresh
         # work.  Without this, an interrupted task is invisible forever.
         stale_seconds = max(30, int(os.environ.get("AGENT_TASK_STALE_SECONDS", "300")))
-        recovered_tasks = task_manager.recover_stale_claims(stale_seconds)
         now_ts = time.time()
+        recovered_tasks = []
+        if wait or now_ts - self._last_recovery_at >= 30:
+            recovered_tasks = await asyncio.to_thread(task_manager.recover_stale_claims, stale_seconds)
+            self._last_recovery_at = now_ts
         agents_map = {
             "dispatcher": dispatcher_agent,
             "inventory_manager": inventory_manager_agent,
@@ -193,6 +210,8 @@ class BackgroundAgentWorker:
         }
 
         async def _run_agent(key: str, agent_instance: Any):
+            if self.resetting:
+                return key, None
             # An HTTP manual trigger and the ticker used to invoke the same
             # agent concurrently.  JSON persistence then raced and tasks could
             # remain permanently 'running'.  One lock per specialist gives a
@@ -212,13 +231,14 @@ class BackgroundAgentWorker:
             if key == "buyer_agents":
                 try:
                     due_results = await buyer_agents_fleet.check_due_buyers()
-                    if due_results:
+                    if due_results and not self.resetting:
                         state["last_run"] = datetime.now(timezone.utc).isoformat()
                         state["last_run_ts"] = time.time()
-                        state["actions_count"] += len(due_results)
+                        self._record_buyer_results(state, due_results)
                         return key, due_results
                 except Exception as e:
-                    print(f"Error checking due buyers: {e}", flush=True)
+                    self._buyer_error(state, str(e))
+                    log_agent_action(state["name"], "Buyer cycle failed", str(e))
                 return key, None
 
             base_interval = state.get("interval_seconds", 20)
@@ -261,9 +281,19 @@ class BackgroundAgentWorker:
                     return key, {"error": str(e)}
             return key, None
 
-        # Build list of run tasks including buyer agents fleet
-        tasks = [_run_agent(k, inst) for k, inst in agents_map.items()]
-        tasks.append(_run_agent("buyer_agents", buyer_agents_fleet))
+        agents_map["buyer_agents"] = buyer_agents_fleet
+        if not wait:
+            for key, agent in agents_map.items():
+                task = self._cycles.get(key)
+                if task and not task.done():
+                    continue
+                if task and not task.cancelled():
+                    error = task.exception()
+                    if error:
+                        log_agent_action(self.agent_states[key]["name"], "Scheduler error", str(error))
+                self._cycles[key] = asyncio.create_task(_run_agent(key, agent))
+            return {}
+        tasks = [_run_agent(key, agent) for key, agent in agents_map.items()]
 
         # Run all agents concurrently and asynchronously together
         results_list = await asyncio.gather(
@@ -282,9 +312,45 @@ class BackgroundAgentWorker:
 
         return results
 
+    def _buyer_error(self, state, error):
+        state.update(status="ERROR", last_error=error, error_count=state.get("error_count", 0) + 1)
+
+    def _record_buyer_results(self, state, results):
+        completed = sum(bool(result.get("success")) for result in results)
+        state.update(last_run=datetime.now(timezone.utc).isoformat(), last_run_ts=time.time(),
+                     actions_count=state.get("actions_count", 0) + completed,
+                     last_summary=f"{completed} of {len(results)} shopper cycles completed")
+        if completed == len(results):
+            state.update(status="RUNNING 24/7", last_error=None)
+        else:
+            self._buyer_error(state, next((r.get("error") for r in results if not r.get("success") and r.get("error")), "A shopper cycle could not complete."))
+
+    async def trigger_buyers(self, buyer_id="all", *, run_id=None):
+        from backend.buyer_agents import buyer_agents_fleet
+
+        if buyer_mode() == "unavailable":
+            return {"success": False, "error": "Buyer simulation is unavailable in this payment profile."}
+        state = self.agent_states["buyer_agents"]
+        lock = self._agent_locks.setdefault("buyer_agents", asyncio.Lock())
+        async with lock:
+            if self.resetting:
+                return {"success": False, "error": "Store reset is in progress."}
+            state["status"] = "EXECUTING"
+            try:
+                if buyer_id == "all":
+                    results = (await buyer_agents_fleet.run_all_buyers_step(run_id=run_id))["results"]
+                else:
+                    results = [await buyer_agents_fleet.execute_buyer_step(buyer_id, run_id=run_id)]
+                self._record_buyer_results(state, results)
+            except Exception as exc:
+                self._buyer_error(state, str(exc))
+                log_agent_action(state["name"], "Buyer cycle failed", str(exc), autonomous=False)
+                return {"success": False, "error": str(exc)}
+        return {"success": all(r.get("success") for r in results), "agent": "buyer_agents",
+                "results": results, "error": state.get("last_error")}
+
     async def trigger_agent(self, agent_key: str) -> Dict[str, Any]:
         """Manually triggers an instant autonomous execution for a specific agent or buyer fleet."""
-        from backend.buyer_agents import buyer_agents_fleet
         agents_map = {
             "dispatcher": dispatcher_agent,
             "inventory_manager": inventory_manager_agent,
@@ -295,25 +361,8 @@ class BackgroundAgentWorker:
             "ceo": ceo_agent
         }
 
-        if agent_key in ["buyer_agents", "buyers", "all_buyers"]:
-            state = self.agent_states.get("buyer_agents", {})
-            lock = self._agent_locks.setdefault("buyer_agents", asyncio.Lock())
-            if lock.locked():
-                return {"success": False, "agent": "buyer_agents", "error": "Agent is already executing"}
-            async with lock:
-                state["status"] = "EXECUTING"
-                try:
-                    res = await buyer_agents_fleet.run_all_buyers_step()
-                    state["last_run"] = datetime.now(timezone.utc).isoformat()
-                    state["last_run_ts"] = time.time()
-                    state["actions_count"] += 1
-                    state["status"] = "RUNNING 24/7"
-                    return {"success": True, "agent": "buyer_agents", "result": res}
-                except Exception as e:
-                    state["status"] = "ERROR"
-                    state["last_error"] = str(e)
-                    state["error_count"] = int(state.get("error_count", 0)) + 1
-                    return {"success": False, "error": str(e)}
+        if agent_key in {"buyer_agents", "buyers", "all_buyers"}:
+            return await self.trigger_buyers()
 
         if agent_key not in agents_map:
             return {"success": False, "error": f"Unknown agent '{agent_key}'"}
@@ -372,7 +421,9 @@ class BackgroundAgentWorker:
         now_ts = time.time()
         for k, v in self.agent_states.items():
             enriched = dict(v)
-            if not self._running and enriched.get("status") != "EXECUTING":
+            if not enriched.get("enabled", True) and enriched.get("status") != "EXECUTING":
+                enriched["status"] = "PAUSED"
+            elif not self._running and enriched.get("status") not in {"EXECUTING", "ERROR"}:
                 enriched["status"] = "MANUAL"
             interval = v.get("interval_seconds", 300)
             last_ts = v.get("last_run_ts", 0.0)

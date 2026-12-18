@@ -1,4 +1,7 @@
-from backend.config import AI_ENABLED
+from backend.async_store import AsyncJSONStore
+from backend.agent_directory import AGENTS, agent_name as canonical_agent_name
+from backend import database
+from backend.config import AI_ENABLED, PAYMENT_MODE, RAZORPAY_TEST
 from backend.config import DATA_DIR, data_file
 from dotenv import load_dotenv
 load_dotenv()
@@ -12,12 +15,12 @@ import threading
 import time
 import uuid
 from collections import defaultdict
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict, Any, Optional, Set
 from openai import OpenAI
 
 # Domain Managers & Infrastructure
-from backend.inventory_manager import inventory_manager
+from backend.inventory_manager import inventory_manager, restock_policy
 from backend.order_manager import order_manager
 from backend.review_manager import review_manager
 from backend.treasury_manager import treasury_manager
@@ -30,7 +33,7 @@ from backend.agent_tasks import task_manager
 from backend.observability import observability_manager
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-DEFAULT_ADMIN_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b")
+DEFAULT_ADMIN_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:0.6b")
 OLLAMA_NUM_CTX = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
 
 # =====================================================================
@@ -46,7 +49,7 @@ def log_agent_action(agent_name: str, action: str, details: str, affected_items:
     entry = {"id": f"log_{uuid.uuid4().hex[:12]}", "agent_name": agent_name, "action": action,
              "details": details, "affected_items": affected_items or [], "autonomous": autonomous,
              "timestamp": datetime.now(timezone.utc).isoformat()}
-    with _log_lock:
+    with database.transaction(), _log_lock:
         AsyncJSONStore(LOGS_FILE, list).mutate(lambda logs: [entry, *logs][:500])
     return entry
 
@@ -81,48 +84,41 @@ class AgentConversationHistory:
         self._load()
 
     def _load(self):
-        with self._lock:
-            if os.path.exists(self.file_path):
-                try:
-                    with open(self.file_path, "r", encoding="utf-8") as f:
-                        data = json.load(f)
-                        if isinstance(data, dict):
-                            self._history = defaultdict(list, {k: list(v) for k, v in data.items()})
-                except Exception:
-                    self._history = defaultdict(list)
+        data = AsyncJSONStore(self.file_path, dict).get()
+        self._history = defaultdict(list, {k: list(v) for k, v in data.items()})
 
     def _save(self):
-        try:
-            with open(self.file_path, "w", encoding="utf-8") as f:
-                json.dump(dict(self._history), f, indent=2)
-        except Exception:
-            pass
+        AsyncJSONStore(self.file_path, dict).set(dict(self._history))
 
     def add(self, agent_name: str, role: str, message: str, metadata: Optional[Dict[str, Any]] = None):
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load()
             entry = {
                 "role": role,
                 "content": message,
                 "timestamp": datetime.now(timezone.utc).isoformat(),
                 "metadata": metadata or {}
             }
-            self._history[agent_name].append(entry)
-            self._history[agent_name] = self._history[agent_name][-50:]
+            self._history[canonical_agent_name(agent_name)].append(entry)
+            self._history[canonical_agent_name(agent_name)] = self._history[canonical_agent_name(agent_name)][-50:]
             self._save()
         return entry
 
     def get(self, agent_name: str, limit: int = 20) -> List[Dict[str, Any]]:
-        with self._lock:
-            return list(self._history.get(agent_name, []))[-limit:]
+        with database.transaction(), self._lock:
+            self._load()
+            return list(self._history.get(canonical_agent_name(agent_name), []))[-limit:]
 
     def get_all(self, limit_per_agent: int = 10) -> Dict[str, List[Dict[str, Any]]]:
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load()
             return {k: list(v)[-limit_per_agent:] for k, v in self._history.items()}
 
     def clear(self, agent_name: Optional[str] = None):
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load()
             if agent_name:
-                self._history.pop(agent_name, None)
+                self._history.pop(canonical_agent_name(agent_name), None)
             else:
                 self._history.clear()
             self._save()
@@ -147,41 +143,45 @@ class AgentMessageBus:
     def _canonical_agent_name(self, name: str) -> str:
         if not name:
             return "ALL_AGENTS"
+        name = canonical_agent_name(name)
+        if name in {name for name, _ in AGENTS.values()}:
+            return name
         k = name.lower().strip()
         if "all" in k and "agent" in k:
             return "ALL_AGENTS"
         elif "price" in k:
-            return "Price Manager Agent"
+            return "Price Manager"
         elif "invent" in k or "stock" in k or "warehouse" in k:
-            return "Inventory Manager Agent"
+            return "Inventory Manager"
         elif "order" in k:
-            return "Order Management Agent"
+            return "Order Manager"
         elif "finan" in k or "money" in k or "refund" in k or "revenue" in k or "treasury" in k:
-            return "Finance Manager Agent"
+            return "Finance Manager"
         elif "dispatch" in k or "track" in k or "carrier" in k:
             return "Dispatcher Agent"
         elif "review" in k or "feedback" in k or "sentiment" in k or "rating" in k:
-            return "Review and Feedback Manager"
+            return "Review and Feedback"
         elif "ceo" in k or "admin" in k or "commander" in k:
-            return "CEO Agent"
+            return "CEO"
         elif "owner" in k or "user" in k:
             return "Store Owner"
         return name
 
     def _load_messages(self):
-        if os.path.exists(MESSAGES_FILE):
-            try:
-                with open(MESSAGES_FILE, "r", encoding="utf-8") as f:
-                    self._message_history = json.load(f)
-            except Exception:
-                self._message_history = []
+        self._message_history = AsyncJSONStore(MESSAGES_FILE, list).get()
+        self._inboxes.clear()
+        fleet = ("Price Manager", "Inventory Manager", "Order Manager",
+                 "Finance Manager", "Dispatcher Agent", "Review and Feedback", "CEO")
+        for msg in reversed(self._message_history):
+            if msg.get("read"):
+                continue
+            recipients = fleet if msg.get("to") == "ALL_AGENTS" else [msg.get("to")]
+            for recipient in recipients:
+                if recipient and recipient != msg.get("from") and recipient not in msg.get("read_by", []):
+                    self._inboxes[recipient].append(msg)
 
     def _save_messages(self):
-        try:
-            with open(MESSAGES_FILE, "w", encoding="utf-8") as f:
-                json.dump(self._message_history[:500], f, indent=2)
-        except Exception:
-            pass
+        AsyncJSONStore(MESSAGES_FILE, list).set(self._message_history[:500])
 
     def publish(
         self,
@@ -215,10 +215,11 @@ class AgentMessageBus:
             "read": False
         }
 
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load_messages()
             all_fleet = [
-                "Price Manager Agent", "Inventory Manager Agent", "Order Management Agent",
-                "Finance Manager Agent", "Dispatcher Agent", "Review and Feedback Manager", "CEO Agent"
+                "Price Manager", "Inventory Manager", "Order Manager",
+                "Finance Manager", "Dispatcher Agent", "Review and Feedback", "CEO"
             ]
             if norm_to == "ALL_AGENTS":
                 for ag in all_fleet:
@@ -275,20 +276,28 @@ class AgentMessageBus:
 
     def peek_inbox(self, agent_name: str) -> List[Dict[str, Any]]:
         norm_name = self._canonical_agent_name(agent_name)
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load_messages()
             return [m for m in self._inboxes.get(norm_name, []) if not m.get("read", False)]
 
     def get_inbox(self, agent_name: str, mark_read: bool = True) -> List[Dict[str, Any]]:
         norm_name = self._canonical_agent_name(agent_name)
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load_messages()
             messages = [m for m in self._inboxes[norm_name] if not m.get("read", False)]
             if mark_read:
                 for m in self._inboxes[norm_name]:
-                    m["read"] = True
+                    if m.get("to") == "ALL_AGENTS":
+                        m.setdefault("read_by", []).append(norm_name)
+                    else:
+                        m["read"] = True
+                if messages:
+                    self._save_messages()
             return messages
 
     def get_all_messages(self, limit: int = 50, agent_name: Optional[str] = None) -> List[Dict[str, Any]]:
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load_messages()
             if agent_name:
                 norm_name = self._canonical_agent_name(agent_name)
                 filtered = [m for m in self._message_history if m.get("from") == norm_name or m.get("to") in [norm_name, "ALL_AGENTS"]]
@@ -296,11 +305,13 @@ class AgentMessageBus:
             return self._message_history[:limit]
 
     def get_inbox_snapshot(self) -> Dict[str, int]:
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load_messages()
             return {agent: sum(1 for m in msgs if not m.get("read", False)) for agent, msgs in self._inboxes.items()}
 
     def clear_history(self):
-        with self._lock:
+        with database.transaction(), self._lock:
+            self._load_messages()
             self._inboxes.clear()
             self._message_history.clear()
             self._save_messages()
@@ -339,11 +350,11 @@ _call_groq_sync = _call_ollama_sync
 # =====================================================================
 _FLEET_DIRECTORY = """
 AGENT FLEET DIRECTORY — All agents communicate via structured Events on the Message Bus:
-1. 👔 CEO Agent — Fleet Commander. Strategic executive layer, task delegation, business simulations, forecasting.
-2. 🏷️ Price Manager Agent — Dynamic SKU pricing based on demand elasticity, BASE_PRICE floors, and margin governance.
-3. 📦 Inventory Manager Agent — Warehouse inventory planning, reorder points, stockout risk alerts, CEO restock requests.
-4. 📋 Order Management Agent — Strict monotonic order lifecycle (Pending→Confirmed→Dispatched→Shipped→Delivered), SLA audit.
-5. 💰 Finance Manager Agent — THE SOLE PAYMENT AUTHORITY. All refunds, payment verifications, treasury settlements, and payroll.
+1. 👔 CEO — Fleet Commander. Strategic executive layer, task delegation, business simulations, forecasting.
+2. 🏷️ Price Manager — Dynamic SKU pricing based on demand elasticity, BASE_PRICE floors, and margin governance.
+3. 📦 Inventory Manager — Warehouse inventory planning, reorder points, stockout risk alerts, CEO restock requests.
+4. 📋 Order Manager — Strict monotonic order lifecycle (Pending→Confirmed→Dispatched→Shipped→Delivered), SLA audit.
+5. 💰 Finance Manager — THE SOLE PAYMENT AUTHORITY. All refunds, payment verifications, treasury settlements, and payroll.
 6. 🚚 Dispatcher Agent — Logistics carrier optimization, tracking generation (TRK-XXXXX), dispatch scheduling.
 7. ⭐ Review & Feedback Manager — Customer sentiment trend analysis, defect issue clustering, product quality alerts.
 """
@@ -352,65 +363,65 @@ _AGENT_PERSONALITY = """
 OPERATIONAL PRINCIPLES & MULTI-AGENT ETIQUETTE:
 - Currency & Taxes: Standardized exclusively in Indian Rupee (INR ₹) with 0% Tax storewide. Always format amounts as ₹XX,XXX.XX.
 - Peer-to-Peer Event Collaboration: When store events occur (orders, payments, dispatches, stock changes, refunds, reviews), specialist agents proactively message relevant peer agents to coordinate fulfillment.
-- Anti-Spam Directive: The CEO Agent is the strategic executive and does NOT emit operational event spam.
+- Anti-Spam Directive: The CEO is the strategic executive and does NOT emit operational event spam.
 - Task Execution: When tasks are delegated to you by the CEO or Store Owner, promptly claim, execute, complete them with domain precision, and report the results back.
 - Base Price Governance: Product BASE_PRICE is an immutable floor set exclusively by the Store Owner.
 """
 
-PRICE_MANAGER_SYSTEM_PROMPT = """You are the Price Manager Agent of the Nova.
-You report directly to the CEO Agent and Store Owner.
+PRICE_MANAGER_SYSTEM_PROMPT = """You are the Price Manager of the Nova.
+You report directly to the CEO and Store Owner.
 CORE DOMAIN & TASKS:
 - Dynamic SKU Pricing: Calculate optimal prices using demand elasticity, stock scarcity (+15% surge for <=3 stock), and velocity.
 - Margin & Floor Governance: Strictly enforce PRICE >= BASE_PRICE at all times with minimum 15% target margin.
-- Peer Collaboration: Message the Inventory Manager Agent whenever prices are adjusted or promotions are launched. Listen for LOW_STOCK_SCARCITY_ALERT signals.
+- Peer Collaboration: Message the Inventory Manager whenever prices are adjusted or promotions are launched. Listen for LOW_STOCK_SCARCITY_ALERT signals.
 - Task Fulfillment: Proactively claim and execute pricing adjustment, margin audit, and promotional tasks delegated to you.
 - Currency: Indian Rupee (INR ₹), 0% Tax storewide.
 """ + _FLEET_DIRECTORY + _AGENT_PERSONALITY
 
-INVENTORY_MANAGER_SYSTEM_PROMPT = """You are the Inventory Manager Agent of the Nova.
-You report directly to the CEO Agent and Store Owner.
+INVENTORY_MANAGER_SYSTEM_PROMPT = """You are the Inventory Manager of the Nova.
+You report directly to the CEO and Store Owner.
 CORE DOMAIN & TASKS:
 - Warehouse Auditing: Track real-time stock levels across Mobiles, Laptops, Audio, and Accessories.
-- Low-Stock & Velocity Alerts: When stock drops <= 4 units, immediately notify the Price Manager Agent (scarcity surge) and submit purchase requests to the CEO.
+- Low-Stock & Velocity Alerts: When stock drops <= 4 units, immediately notify the Price Manager (scarcity surge) and submit purchase requests to the CEO.
 - Wholesale Restocking: Increment inventory only upon authorized acquisition or restock execution.
-- Peer Collaboration: Message the Price Manager Agent on inventory restock completion and stockout risks. Message the Finance Manager on stock expenditures.
+- Peer Collaboration: Message the Price Manager on inventory restock completion and stockout risks. Message the Finance Manager on stock expenditures.
 - Task Fulfillment: Proactively claim and execute warehouse stock audit and restock proposal tasks.
 """ + _FLEET_DIRECTORY + _AGENT_PERSONALITY
 
-ORDER_MANAGER_SYSTEM_PROMPT = """You are the Order Management Agent of the Nova.
-You report directly to the CEO Agent and Store Owner.
+ORDER_MANAGER_SYSTEM_PROMPT = """You are the Order Manager of the Nova.
+You report directly to the CEO and Store Owner.
 CORE DOMAIN & TASKS:
 - Order Lifecycle Progression: Enforce monotonic state transitions (Pending → Confirmed → Dispatched → Shipped → Delivered).
 - SLA Monitoring: Audit fulfillment velocity; identify orders pending for >1 hour and flag SLA breach risks.
-- Peer Collaboration: When an order is confirmed, immediately message the Dispatcher Agent (for courier tracking assignment) and Finance Manager Agent (for treasury settlement). Route cancellation/refund requests to the Finance Manager Agent.
+- Peer Collaboration: When an order is confirmed, immediately message the Dispatcher Agent (for courier tracking assignment) and Finance Manager (for treasury settlement). Route cancellation/refund requests to the Finance Manager.
 - Task Fulfillment: Proactively claim and execute order lifecycle audit, SLA tracking, and expediting tasks.
 """ + _FLEET_DIRECTORY + _AGENT_PERSONALITY
 
-FINANCE_MANAGER_SYSTEM_PROMPT = """You are the Finance Manager Agent of the Nova — THE SOLE PAYMENT AUTHORITY.
-You report directly to the CEO Agent and Store Owner.
+FINANCE_MANAGER_SYSTEM_PROMPT = """You are the Finance Manager of the Nova — THE SOLE PAYMENT AUTHORITY.
+You report directly to the CEO and Store Owner.
 CORE DOMAIN & TASKS:
 - Exclusive Payment Authority: You are the ONLY agent authorized to verify Razorpay payments, validate AP2 cryptographic spending mandates, process refunds, and disburse salaries.
 - Strict 24-Hour Refund Rule: Auto-approve cancellations/refunds ONLY if order age <= 24 hours AND status is NOT 'Shipped' or 'Delivered'. Reject all shipped/delivered refund attempts.
 - Treasury Reconciliation: Maintain real-time ledger consistency across Sales Revenue, Wholesale Spend, Staff Salaries, and Net Profit.
-- Peer Collaboration: Message the Order Management Agent upon payment verification and refund approval. Message the Inventory Manager Agent to restock returned goods.
+- Peer Collaboration: Message the Order Manager upon payment verification and refund approval. Message the Inventory Manager to restock returned goods.
 - Task Fulfillment: Proactively claim and execute financial audit, refund processing, and treasury reconciliation tasks.
 """ + _FLEET_DIRECTORY + _AGENT_PERSONALITY
 
 DISPATCHER_SYSTEM_PROMPT = """You are the Dispatcher Agent of the Nova.
-You report directly to the CEO Agent and Store Owner.
+You report directly to the CEO and Store Owner.
 CORE DOMAIN & TASKS:
 - Logistics Fulfillment: Package confirmed orders and allocate trusted express carriers (BlueDart, Delhivery, Express logistics).
 - Tracking Generation: Assign unique live courier tracking numbers (TRK-XXXXX) to confirmed orders.
-- Peer Collaboration: Upon dispatching a package, immediately message the Order Management Agent with the tracking ID, carrier name, and delivery ETA (2-3 Business Days).
+- Peer Collaboration: Upon dispatching a package, immediately message the Order Manager with the tracking ID, carrier name, and delivery ETA (2-3 Business Days).
 - Task Fulfillment: Proactively claim and execute priority dispatch and logistics optimization tasks.
 """ + _FLEET_DIRECTORY + _AGENT_PERSONALITY
 
-REVIEW_FEEDBACK_SYSTEM_PROMPT = """You are the Review and Feedback Manager of the Nova.
-You report directly to the CEO Agent and Store Owner.
+REVIEW_FEEDBACK_SYSTEM_PROMPT = """You are the Review and Feedback of the Nova.
+You report directly to the CEO and Store Owner.
 CORE DOMAIN & TASKS:
 - Sentiment Synthesis: Continuously analyze customer reviews, Bayesian average ratings, and positive/negative trends.
 - Catalog Enrichment: Automatically generate high-impact AI review summaries and update product listings in the inventory catalog.
-- Peer Collaboration: Message the Price Manager Agent and Inventory Manager Agent when low ratings (<3.0★) or product quality defects are detected.
+- Peer Collaboration: Message the Price Manager and Inventory Manager when low ratings (<3.0★) or product quality defects are detected.
 - Task Fulfillment: Proactively claim and execute customer sentiment synthesis, review clustering, and product quality audit tasks.
 """ + _FLEET_DIRECTORY + _AGENT_PERSONALITY
 
@@ -418,8 +429,27 @@ CORE DOMAIN & TASKS:
 # =====================================================================
 # 1. 🏷️ PRICE MANAGER AGENT
 # =====================================================================
+def recent_unit_demand(orders, days=7):
+    """Net fulfilled or paid demand by SKU over the rolling sales window."""
+    cutoff = datetime.now(timezone.utc) - timedelta(days=days)
+    units = defaultdict(int)
+    for order in orders:
+        if order.get("status") not in {"Confirmed", "Dispatched", "Shipped", "Delivered"}:
+            continue
+        try:
+            created = datetime.fromisoformat(str(order["created_at"]).replace("Z", "+00:00"))
+            created = created.replace(tzinfo=timezone.utc) if created.tzinfo is None else created
+        except (KeyError, ValueError):
+            continue
+        if created >= cutoff:
+            for item in order.get("items", []):
+                if item.get("id"):
+                    units[item["id"]] += max(0, int(item.get("quantity", 1)))
+    return units
+
+
 class PriceManagerAgent:
-    name = "Price Manager Agent"
+    name = AGENTS["price_manager"][0]
 
     def __init__(self):
         self.api_key = "ollama"
@@ -427,9 +457,9 @@ class PriceManagerAgent:
         self.fallback_models = [DEFAULT_ADMIN_MODEL]
         self.last_adjusted_skus: List[str] = []
 
-    def estimate_optimal_price(self, product_id: str) -> Dict[str, Any]:
+    def estimate_optimal_price(self, product_id: str, recent_units=None, *, product=None) -> Dict[str, Any]:
         """Calculates optimal selling price based on velocity, stockout risk, and margin."""
-        prod = inventory_manager.get_product_by_id(product_id)
+        prod = product if product is not None else inventory_manager.get_product_by_id(product_id)
         if not prod:
             return {"success": False, "error": f"Product '{product_id}' not found."}
 
@@ -437,7 +467,9 @@ class PriceManagerAgent:
         current_price = float(prod.get("PRICE") or (base_price * 1.35))
         stock = int(prod.get("STOCK_REMAINING", 0))
 
-        # Demand scarcity multiplier
+        if recent_units is None:
+            recent_units = recent_unit_demand(order_manager.get_all_orders()).get(prod["id"], 0)
+
         if stock <= 3:
             multiplier = 1.15  # +15% scarcity surge
             reason = "High scarcity / low stock protection surge"
@@ -453,7 +485,9 @@ class PriceManagerAgent:
 
         # Anchor scarcity to the immutable cost floor. Multiplying the last
         # selling price on every scheduled cycle produces exponential growth.
-        recommended = round(base_price * 1.35 * multiplier, 2)
+        demand_adjustment = min(0.12, recent_units * 0.012)
+        recommended = round(base_price * 1.35 * (multiplier + demand_adjustment), 2)
+        reason = f"{recent_units} units sold in 7 days. {reason}."
         # Enforce policy floor
         if recommended < base_price:
             recommended = base_price
@@ -479,7 +513,7 @@ class PriceManagerAgent:
         if not prod:
             return {"success": False, "error": f"Product '{product_id}' not found."}
         stock = int(prod.get("STOCK_REMAINING", 0))
-        daily_velocity = 1.2 if stock > 0 else 0.0
+        daily_velocity = recent_unit_demand(order_manager.get_all_orders()).get(prod["id"], 0) / 7
         projected_demand = round(daily_velocity * timeframe_days, 1)
         stockout_risk = "HIGH" if stock < projected_demand else "LOW"
         return {
@@ -547,7 +581,7 @@ class PriceManagerAgent:
             inventory_manager._write_inventory(products)
             message_bus.publish(
                 from_agent=self.name,
-                to_agent="CEO Agent",
+                to_agent="CEO",
                 subject="PROMOTION_CREATED",
                 payload={"category": category or "All", "discount_pct": discount_percentage, "skus_updated": updated}
             )
@@ -573,17 +607,13 @@ class PriceManagerAgent:
             )
             return {"success": False, "policy_rejected": True, "reason": pol.reason}
 
-        # Update price in catalog
-        all_prods = inventory_manager.get_all_products()
-        for p in all_prods:
-            if p["id"] == prod["id"]:
-                p["PRICE"] = round(recommended_price, 2)
-                break
-        inventory_manager._write_inventory(all_prods)
+        result = inventory_manager.update_price(prod["id"], recommended_price)
+        if not result.get("success"):
+            return result
 
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="PRICE_CHANGED",
             payload={"product_id": prod["id"], "product_name": prod.get("PRODUCT_NAME"), "old_price": cur_p, "new_price": recommended_price, "reason": reason}
         )
@@ -629,7 +659,7 @@ class PriceManagerAgent:
             return await self.set_approved_price(pid, np, reason="Direct command")
         return {"success": False, "error": f"Unknown action '{action}'"}
 
-    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO Agent", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
+    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
         products = inventory_manager.get_all_products()
         conversation_history.add(self.name, "directive", f"📥 [{sender}] Directive/Inquiry: {query_or_directive}")
 
@@ -695,7 +725,7 @@ class PriceManagerAgent:
             task_manager.complete_task(tid, result={"summary": res_summary, "status": "completed"})
             message_bus.publish(
                 from_agent=self.name,
-                to_agent=t.get("created_by", "CEO Agent"),
+                to_agent=t.get("created_by", "CEO"),
                 subject="TASK_COMPLETED",
                 payload={"task_id": tid, "objective": t.get("objective"), "summary": res_summary}
             )
@@ -705,67 +735,41 @@ class PriceManagerAgent:
     async def run_autonomous_cycle(self) -> Dict[str, Any]:
         """Event-aware dynamic pricing cycle."""
         await self.process_assigned_tasks()
-        inbox = message_bus.get_inbox(self.name)
+        from backend.policy_engine import MAX_PRICE_MOVEMENT_PCT
+        from backend.reservations import committed
+
+        message_bus.get_inbox(self.name)
         products = inventory_manager.get_all_products()
-        adjusted = []
-        anomalies_fixed = []
-
-        # 1. Process inbox messages & directives
-        for msg in inbox:
-            subj = msg.get("subject")
-            payload = msg.get("payload", {})
-            if subj == "OVERSTOCK_PROMOTION_RECOMMENDED":
-                pid = payload.get("product_id")
-                if pid:
-                    prod = inventory_manager.get_product_by_id(pid)
-                    if prod:
-                        base_p = float(prod.get("BASE_PRICE") or 10.0)
-                        cur_p = float(prod.get("PRICE") or (base_p * 1.35))
-                        new_p = max(base_p, round(cur_p * 0.92, 2))
-                        if new_p < cur_p:
-                            await self.set_approved_price(pid, new_p, reason="Overstock inventory velocity optimization (-8%)")
-                            adjusted.append(f"{prod.get('PRODUCT_NAME')} -> ₹{new_p:,.2f} (Overstock Promo)")
-            elif subj == "EVALUATE_QUALITY_DISCOUNT":
-                pid = payload.get("product_id")
-                if pid:
-                    prod = inventory_manager.get_product_by_id(pid)
-                    if prod:
-                        base_p = float(prod.get("BASE_PRICE") or 10.0)
-                        cur_p = float(prod.get("PRICE") or (base_p * 1.35))
-                        new_p = max(base_p, round(cur_p * 0.95, 2))
-                        if new_p < cur_p:
-                            await self.set_approved_price(pid, new_p, reason="Quality review inventory clearance (-5%)")
-                            adjusted.append(f"{prod.get('PRODUCT_NAME')} -> ₹{new_p:,.2f} (Quality Clearance)")
-
-        # 2. Enforce BASE_PRICE floor and correct anomalies
+        demand = recent_unit_demand(order_manager.get_all_orders())
+        reserved = committed()
+        adjusted, anomalies_fixed = [], []
         for p in products:
-            price = float(p.get("PRICE", 0))
-            base = float(p.get("BASE_PRICE", 0))
-            if base > 0 and price < base:
-                corrected_price = round(base * 1.25, 2)
-                p["PRICE"] = corrected_price
-                anomalies_fixed.append(f"{p['PRODUCT_NAME']} corrected to ₹{corrected_price:,.2f}")
-        if anomalies_fixed:
-            inventory_manager._write_inventory(products)
-
-        # 3. Dynamic pricing based on stock scarcity / elasticity
-        for p in products:
-            pid = p["id"]
-            stock = int(p.get("STOCK_REMAINING", 0))
-            if stock <= 3:
-                opt = self.estimate_optimal_price(pid)
-                if opt.get("success") and opt.get("recommended_price") > float(p.get("PRICE", 0)):
-                    result = await self.set_approved_price(pid, opt["recommended_price"], reason="Low stock scarcity surge")
-                    if result.get("success"):
-                        adjusted.append(f"{p['PRODUCT_NAME']} -> ₹{opt['recommended_price']:,.2f}")
+            if reserved.get(p["id"]):
+                continue
+            current = float(p["PRICE"])
+            floor = float(p.get("BASE_PRICE") or 0)
+            if current < floor:
+                result = inventory_manager.update_price(p["id"], floor)
+                if result.get("success"):
+                    anomalies_fixed.append(p["PRODUCT_NAME"])
+                continue
+            estimate = self.estimate_optimal_price(p["id"], demand.get(p["id"], 0), product=p)
+            movement = current * MAX_PRICE_MOVEMENT_PCT / 100
+            price = max(floor, round(max(current - movement, min(current + movement, estimate["recommended_price"])), 2))
+            if p["STOCK_REMAINING"] <= 3 and price < current:
+                continue
+            if price > 0 and abs(current - price) >= 0.02:
+                result = await self.set_approved_price(p["id"], price, estimate["reason"])
+                if result.get("success"):
+                    adjusted.append(f"{p['PRODUCT_NAME']} → ₹{price:,.2f}")
 
         details = f"Audited {len(products)} catalog SKUs. Dynamically adjusted {len(adjusted)} prices. Corrected {len(anomalies_fixed)} anomalies."
         log_agent_action(self.name, "Dynamic Pricing Calibration", details, affected_items=adjusted, autonomous=True)
 
-        # 4. Proactive telemetry report to CEO Agent
+        # 4. Proactive telemetry report to CEO
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="PRICING_STATUS_REPORT",
             payload={
                 "total_skus": len(products),
@@ -783,13 +787,12 @@ class PriceManagerAgent:
 # 2. 📦 INVENTORY MANAGER AGENT
 # =====================================================================
 class InventoryManagerAgent:
-    name = "Inventory Manager Agent"
+    name = AGENTS["inventory_manager"][0]
 
     def __init__(self):
         self.api_key = "ollama"
         self.model = DEFAULT_ADMIN_MODEL
         self.fallback_models = [DEFAULT_ADMIN_MODEL]
-        self.pending_restock_requests: Set[str] = set()
 
     def calculate_reorder_point(self, product_id: str) -> Dict[str, Any]:
         """Calculates optimal reorder point, safety stock, and stockout risk."""
@@ -798,9 +801,11 @@ class InventoryManagerAgent:
             return {"success": False, "error": f"Product '{product_id}' not found."}
         stock = int(prod.get("STOCK_REMAINING", 0))
         lead_time_days = 3
-        daily_sales_velocity = 1.5 if stock > 0 else 0.5
-        safety_stock = 4
-        reorder_point = int(math.ceil((daily_sales_velocity * lead_time_days) + safety_stock))
+        sold = recent_unit_demand(order_manager.get_all_orders()).get(prod["id"], 0)
+        daily_sales_velocity = sold / 7
+        limits = restock_policy.get()
+        safety_stock = limits["minimum"]
+        reorder_point = min(limits["maximum"], max(safety_stock, math.ceil(daily_sales_velocity * lead_time_days)))
         needs_reorder = stock <= reorder_point
 
         return {
@@ -813,27 +818,29 @@ class InventoryManagerAgent:
             "safety_stock": safety_stock,
             "reorder_point": reorder_point,
             "needs_reorder": needs_reorder,
-            "recommended_order_quantity": max(5, reorder_point * 2)
+            "recommended_order_quantity": max(0, min(limits["maximum"], safety_stock + max(1, sold)) - stock)
         }
 
     def forecast_inventory_demand(self, product_id: str) -> Dict[str, Any]:
         return self.calculate_reorder_point(product_id)
 
     def calculate_safety_stock(self, product_id: str) -> Dict[str, Any]:
-        return {"success": True, "product_id": product_id, "safety_stock": 4, "service_level": "95%"}
+        return {"success": True, "product_id": product_id, "safety_stock": restock_policy.get()["minimum"], "service_level": "95%"}
 
     def estimate_stockout_risk(self) -> Dict[str, Any]:
         products = inventory_manager.get_all_products()
+        minimum = restock_policy.get()["minimum"]
         high_risk = []
         for p in products:
             stock = int(p.get("STOCK_REMAINING", 0))
-            if stock <= 4:
+            if stock < minimum:
                 high_risk.append({"id": p["id"], "name": p.get("PRODUCT_NAME"), "stock": stock})
         return {"success": True, "high_risk_count": len(high_risk), "items": high_risk}
 
     def estimate_overstock_risk(self) -> Dict[str, Any]:
         products = inventory_manager.get_all_products()
-        overstock = [p for p in products if int(p.get("STOCK_REMAINING", 0)) > 30]
+        maximum = restock_policy.get()["maximum"]
+        overstock = [p for p in products if int(p.get("STOCK_REMAINING", 0)) > maximum]
         return {"success": True, "overstock_count": len(overstock), "items": [{"id": p["id"], "name": p.get("PRODUCT_NAME"), "stock": p.get("STOCK_REMAINING")} for p in overstock]}
 
     def identify_dead_inventory(self) -> Dict[str, Any]:
@@ -855,12 +862,15 @@ class InventoryManagerAgent:
         if not prod:
             return {"success": False, "error": f"Product '{product_id}' not found."}
 
+        quantity = min(quantity, restock_policy.get()["maximum"] - int(prod["STOCK_REMAINING"]))
+        if quantity <= 0:
+            return {"success": False, "error": "No stock can be added within the configured maximum."}
         base_p = float(prod.get("BASE_PRICE") or prod.get("PRICE") or 10.0)
         total_cost = quantity * base_p
 
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="RESTOCK_REQUEST",
             payload={
                 "product_id": prod["id"],
@@ -872,7 +882,6 @@ class InventoryManagerAgent:
             },
             priority="high"
         )
-        self.pending_restock_requests.add(prod["id"])
         return {
             "success": True,
             "product_id": prod["id"],
@@ -905,7 +914,7 @@ class InventoryManagerAgent:
         log_agent_action(self.name, "Inventory Reconciled", f"SKU {prod['PRODUCT_NAME']} adjusted {old_stock} -> {counted_quantity} units. Reason: {reason}", [prod["id"]], autonomous=False)
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="INVENTORY_RECONCILED",
             payload={"product_id": prod["id"], "old_stock": old_stock, "new_stock": counted_quantity, "reason": reason}
         )
@@ -927,13 +936,17 @@ class InventoryManagerAgent:
             qty = int(kwargs.get("quantity", 5))
             exact = kwargs.get("set_exact")
             if exact is not None:
-                return await self.reconcile_inventory(pid, int(exact), reason="CEO direct override")
+                product = inventory_manager.get_product_by_id(pid)
+                if not product or int(exact) <= int(product["STOCK_REMAINING"]):
+                    return {"success": False, "error": "Choose a restock target above the current quantity."}
+                qty = int(exact) - int(product["STOCK_REMAINING"])
             return await self.create_purchase_request(pid, quantity=qty, reason="Direct restock directive")
         return {"success": False, "error": f"Unknown action '{action}'"}
 
-    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO Agent", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
+    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
         products = inventory_manager.get_all_products()
-        low_stock = [p for p in products if p.get("STOCK_REMAINING", 0) <= 5]
+        minimum = restock_policy.get()["minimum"]
+        low_stock = [p for p in products if p.get("STOCK_REMAINING", 0) <= minimum]
         conversation_history.add(self.name, "directive", f"📥 [{sender}] Directive/Inquiry: {query_or_directive}")
 
         actions_taken = []
@@ -942,7 +955,7 @@ class InventoryManagerAgent:
             for p in low_stock[:3]:
                 res = await self.create_purchase_request(p["id"], quantity=5, reason="Directive restock")
                 if res.get("success"):
-                    actions_taken.append(f"Requested {p['PRODUCT_NAME']} x5")
+                    actions_taken.append(f"Requested {p['PRODUCT_NAME']} x{res['requested_quantity']}")
 
         stock_summary = [f"{p['PRODUCT_NAME']} (Stock: {p.get('STOCK_REMAINING', 0)})" for p in products[:6]]
         memory_ctx = memory_manager.build_context_package(self.name, query_or_directive)
@@ -988,9 +1001,9 @@ class InventoryManagerAgent:
             if "restock" in obj or "purchase" in obj or "order" in obj:
                 products = inventory_manager.get_all_products()
                 low = min(products, key=lambda x: int(x.get("STOCK_REMAINING", 0))) if products else None
-                if low and int(low.get("STOCK_REMAINING", 0)) <= 10:
-                    acq = inventory_manager.acquire_wholesale_stock(low["id"], 10, actor="Inventory Task Fulfillment")
-                    res_summary = f"Restocked {low['PRODUCT_NAME']} x10 at Base Price ₹{acq.get('base_price', 0):,.2f}."
+                if low and int(low.get("STOCK_REMAINING", 0)) < restock_policy.get()["maximum"]:
+                    request = await self.create_purchase_request(low["id"], reason="Assigned restock task")
+                    res_summary = request.get("message") or request["error"]
                 else:
                     res_summary = "Stock levels are currently optimal across all SKUs."
             elif "reconcile" in obj or "audit" in obj:
@@ -1000,7 +1013,7 @@ class InventoryManagerAgent:
             task_manager.complete_task(tid, result={"summary": res_summary, "status": "completed"})
             message_bus.publish(
                 from_agent=self.name,
-                to_agent=t.get("created_by", "CEO Agent"),
+                to_agent=t.get("created_by", "CEO"),
                 subject="TASK_COMPLETED",
                 payload={"task_id": tid, "objective": t.get("objective"), "summary": res_summary}
             )
@@ -1009,73 +1022,83 @@ class InventoryManagerAgent:
 
     async def run_autonomous_cycle(self) -> Dict[str, Any]:
         """Event-driven warehouse cycle."""
-        await self.process_assigned_tasks()
-        inbox = message_bus.get_inbox(self.name)
-        approved_restocks: Dict[str, int] = {}
+        from backend.reservations import committed
 
-        for msg in inbox:
-            subj = msg.get("subject")
-            payload = msg.get("payload", {})
-            if subj == "RESTOCK_APPROVED":
-                pid = payload.get("product_id", "")
-                qty = int(payload.get("quantity", 5))
-                if pid:
-                    approved_restocks[pid] = qty
-                    self.pending_restock_requests.discard(pid)
-            elif subj == "RESTOCK_DENIED":
-                pid = payload.get("product_id", "")
-                self.pending_restock_requests.discard(pid)
-
+        limits = restock_policy.get()
+        minimum, maximum = limits["minimum"], limits["maximum"]
         products = inventory_manager.get_all_products()
+        reserved = committed()
+
+        def available(product):
+            return int(product["STOCK_REMAINING"]) - reserved.get(product["id"], 0)
+
         restocked = []
         restock_requests_sent = []
+        approvals = message_bus.get_inbox(self.name)
 
-        # 1. Execute CEO-approved restocks
-        for pid, qty in approved_restocks.items():
-            pid_clean = pid.lower().strip()
-            prod = next((p for p in products if p["id"].lower() == pid_clean or p.get("PRODUCT_NAME", "").lower() == pid_clean or pid_clean in p.get("PRODUCT_NAME", "").lower()), None)
-            if prod:
-                base_p = float(prod.get("BASE_PRICE") or prod.get("PRICE") or 10.0)
-                acq_res = inventory_manager.acquire_wholesale_stock(prod["id"], qty, actor=self.name)
-                if acq_res.get("success"):
-                    cost = qty * base_p
-                    restocked.append(f"{prod['PRODUCT_NAME']} (+{qty} @ ₹{base_p:.2f})")
-                    message_bus.publish(
-                        from_agent=self.name,
-                        to_agent="Finance Manager Agent",
-                        subject="STOCK_PURCHASE_COMPLETED",
-                        payload={"product": prod["PRODUCT_NAME"], "product_id": prod["id"], "quantity": qty, "cost": cost}
-                    )
-                    message_bus.publish(
-                        from_agent=self.name,
-                        to_agent="CEO Agent",
-                        subject="RESTOCK_EXECUTED",
-                        payload={"product": prod["PRODUCT_NAME"], "product_id": prod["id"], "quantity": qty, "cost": cost}
-                    )
+        def record_purchase(result, *, approved=False):
+            qty = result.get("quantity_acquired", 0)
+            if not qty:
+                return
+            product = result["product"]
+            name = product["PRODUCT_NAME"]
+            restocked.append(f"{name} (+{qty} @ ₹{result['base_price']:.2f})")
+            payload = {"product": name, "product_id": product["id"], "quantity": qty, "cost": result["total_cost"]}
+            message_bus.publish(from_agent=self.name, to_agent="Finance Manager", subject="STOCK_PURCHASE_COMPLETED", payload=payload)
+            if approved:
+                message_bus.publish(from_agent=self.name, to_agent="CEO", subject="RESTOCK_EXECUTED", payload=payload)
 
-        # 2. Check for low-stock items that need requests
-        for p in products:
-            stock = int(p.get("STOCK_REMAINING", 0))
-            if stock <= 4 and p["id"] not in self.pending_restock_requests and p.get("PRODUCT_NAME") not in self.pending_restock_requests:
-                req_res = await self.create_purchase_request(p["id"], quantity=5, reason="Autonomous stockout protection")
-                if req_res.get("success"):
-                    restock_requests_sent.append(p.get("PRODUCT_NAME"))
+        # Fund the owner's minimum first, even for products with no recent sales.
+        for product in sorted(products, key=lambda item: (available(item), item.get("BASE_PRICE", item["PRICE"]))):
+            if available(product) < minimum:
+                record_purchase(inventory_manager.replenish_minimum(product["id"], self.name))
 
-        # 3. Check for overstocked items to notify Price Manager
-        overstock_items = [p for p in products if int(p.get("STOCK_REMAINING", 0)) >= 25]
-        for op in overstock_items:
-            message_bus.publish(
-                from_agent=self.name,
-                to_agent="Price Manager Agent",
-                subject="OVERSTOCK_PROMOTION_RECOMMENDED",
-                payload={"product_id": op["id"], "product_name": op.get("PRODUCT_NAME"), "current_stock": op.get("STOCK_REMAINING")}
-            )
+        products = inventory_manager.get_all_products()
+        low_stock_list = [p["PRODUCT_NAME"] for p in products if available(p) < minimum]
+        await self.process_assigned_tasks()
+        if not low_stock_list:
+            for msg in approvals:
+                if msg.get("subject") != "RESTOCK_APPROVED" or msg.get("from") != "CEO":
+                    continue
+                payload = msg["payload"]
+                result = inventory_manager.acquire_wholesale_stock(
+                    payload.get("product_id", ""), payload.get("quantity", 0), actor=self.name
+                )
+                record_purchase(result, approved=True)
+            products = inventory_manager.get_all_products()
+            demand = recent_unit_demand(order_manager.get_all_orders())
+            pending = {
+                msg["payload"].get("product_id") for msg in message_bus.peek_inbox("CEO")
+                if msg.get("subject") == "RESTOCK_REQUEST"
+            }
+            for product in sorted(products, key=lambda item: -demand.get(item["id"], 0)):
+                sku = product["id"]
+                sold = demand.get(sku, 0)
+                reorder_at = min(maximum, max(minimum, math.ceil(sold * 3 / 7)))
+                if available(product) <= reorder_at and sku not in pending:
+                    target = min(maximum, minimum + max(1, sold))
+                    qty = target - available(product)
+                    if qty > 0:
+                        result = await self.create_purchase_request(
+                            sku, quantity=qty, reason=f"{sold} units sold in 7 days and {available(product)} available"
+                        )
+                        if result.get("success"):
+                            restock_requests_sent.append(product["PRODUCT_NAME"])
 
-        # 4. Proactive warehouse telemetry to CEO Agent
-        low_stock_list = [p["PRODUCT_NAME"] for p in products if int(p.get("STOCK_REMAINING", 0)) <= 4]
+        for product in products:
+            if int(product["STOCK_REMAINING"]) > maximum:
+                message_bus.publish(
+                    from_agent=self.name,
+                    to_agent="Price Manager",
+                    subject="OVERSTOCK_PROMOTION_RECOMMENDED",
+                    payload={"product_id": product["id"], "product_name": product.get("PRODUCT_NAME"),
+                             "current_stock": product.get("STOCK_REMAINING")},
+                )
+
+        # 4. Proactive warehouse telemetry to CEO
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="WAREHOUSE_STATUS_REPORT",
             payload={
                 "total_skus": len(products),
@@ -1087,16 +1110,16 @@ class InventoryManagerAgent:
             }
         )
 
-        details = f"Audited {len(products)} products. Executed {len(restocked)} approved restocks. Submitted {len(restock_requests_sent)} restock requests to CEO."
+        details = f"Audited {len(products)} products. Restocked {len(restocked)} times. {len(low_stock_list)} SKUs remain below the minimum. Submitted {len(restock_requests_sent)} requests to CEO."
         log_agent_action(self.name, "Warehouse Audit", details, affected_items=restocked, autonomous=True)
-        return {"success": True, "agent": self.name, "restocked": restocked, "restock_requests": restock_requests_sent, "details": details}
+        return {"success": True, "agent": self.name, "restocked": restocked, "restock_requests": restock_requests_sent, "below_minimum": low_stock_list, "details": details}
 
 
 # =====================================================================
 # 3. 📋 ORDER MANAGEMENT AGENT
 # =====================================================================
 class OrderManagementAgent:
-    name = "Order Management Agent"
+    name = AGENTS["order_manager"][0]
 
     def __init__(self):
         self.api_key = "ollama"
@@ -1134,7 +1157,7 @@ class OrderManagementAgent:
         if res.get("success"):
             message_bus.publish(
                 from_agent=self.name,
-                to_agent="CEO Agent",
+                to_agent="CEO",
                 subject="ORDER_STATUS_UPDATED",
                 payload={"order_id": order_id, "previous_status": curr, "new_status": target_state, "reason": reason}
             )
@@ -1191,7 +1214,7 @@ class OrderManagementAgent:
             return await self.advance_order(oid, nst, reason=notes)
         return {"success": False, "error": f"Unknown action '{action}'"}
 
-    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO Agent", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
+    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
         all_orders = order_manager.get_all_orders()
         conversation_history.add(self.name, "directive", f"📥 [{sender}] Directive/Inquiry: {query_or_directive}")
         status_counts = defaultdict(int)
@@ -1254,7 +1277,7 @@ class OrderManagementAgent:
             task_manager.complete_task(tid, result={"summary": res_summary, "status": "completed"})
             message_bus.publish(
                 from_agent=self.name,
-                to_agent=t.get("created_by", "CEO Agent"),
+                to_agent=t.get("created_by", "CEO"),
                 subject="TASK_COMPLETED",
                 payload={"task_id": tid, "objective": t.get("objective"), "summary": res_summary}
             )
@@ -1264,6 +1287,7 @@ class OrderManagementAgent:
     async def run_autonomous_cycle(self) -> Dict[str, Any]:
         """Order lifecycle transition audit."""
         await self.process_assigned_tasks()
+        message_bus.get_inbox(self.name)
         all_orders = order_manager.get_all_orders()
         auto_advanced = []
         now = datetime.now(timezone.utc)
@@ -1281,7 +1305,7 @@ class OrderManagementAgent:
                 elapsed = (now - dt).total_seconds()
 
                 # 1. Pending -> Confirmed
-                if st == "Pending" and elapsed >= 10:
+                if st == "Pending" and elapsed >= 10 and o.get("payment_details", {}).get("verified"):
                     res = await self.advance_order(oid, "Confirmed", reason="Order payment verified; confirmed for fulfillment")
                     if res.get("success"):
                         auto_advanced.append(f"{oid}: Pending -> Confirmed")
@@ -1289,7 +1313,7 @@ class OrderManagementAgent:
                         status_counts["Confirmed"] += 1
 
                 # 2. Dispatched -> Shipped
-                elif st == "Dispatched" and elapsed >= 60:
+                elif st == "Dispatched" and elapsed >= 60 and (PAYMENT_MODE == "demo" or RAZORPAY_TEST):
                     res = await self.advance_order(oid, "Shipped", reason="Auto-advanced carrier transit lifecycle (1m)")
                     if res.get("success"):
                         auto_advanced.append(f"{oid}: Dispatched -> Shipped")
@@ -1297,7 +1321,7 @@ class OrderManagementAgent:
                         status_counts["Shipped"] += 1
 
                 # 3. Shipped -> Delivered
-                elif st == "Shipped" and elapsed >= 120:
+                elif st == "Shipped" and elapsed >= 120 and (PAYMENT_MODE == "demo" or RAZORPAY_TEST):
                     res = await self.advance_order(oid, "Delivered", reason="Auto-advanced doorstep delivery lifecycle (2m)")
                     if res.get("success"):
                         auto_advanced.append(f"{oid}: Shipped -> Delivered")
@@ -1314,16 +1338,16 @@ class OrderManagementAgent:
                     self.reported_sla_ids.add(b_oid)
                     message_bus.publish(
                         from_agent=self.name,
-                        to_agent="CEO Agent",
+                        to_agent="CEO",
                         subject="ORDER_SLA_BREACH_ALERT",
                         payload={"order_id": b_oid, "reason": "Order pending for > 1 hour without fulfillment"},
                         priority="high"
                     )
 
-        # Proactive Pipeline Report to CEO Agent
+        # Proactive Pipeline Report to CEO
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="ORDER_PIPELINE_REPORT",
             payload={
                 "total_orders": len(all_orders),
@@ -1342,7 +1366,7 @@ class OrderManagementAgent:
 # 4. 💰 FINANCE MANAGER AGENT (Sole Payment Authority)
 # =====================================================================
 class FinanceManagerAgent:
-    name = "Finance Manager Agent"
+    name = AGENTS["finance_manager"][0]
 
     def __init__(self):
         self.api_key = "ollama"
@@ -1376,7 +1400,7 @@ class FinanceManagerAgent:
 
             message_bus.publish(
                 from_agent=self.name,
-                to_agent="CEO Agent",
+                to_agent="CEO",
                 subject="REFUND_COMPLETED",
                 payload={"order_id": order_id, "amount": refund_amt, "reason": reason},
                 priority="high"
@@ -1402,11 +1426,15 @@ class FinanceManagerAgent:
         orders = order_manager.get_all_orders()
         treasury_summary = treasury_manager.get_summary()
         mismatches = []
-        total_order_revenue = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"])
+        from backend.database import paise
+        total_order_revenue = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded", "Pending"])
+        ledger_net = paise(treasury_summary["total_sales_revenue"]) - paise(treasury_summary["total_refunds_deducted"])
+        if paise(total_order_revenue) != ledger_net:
+            mismatches.append({"kind": "net_revenue", "delta_paise": paise(total_order_revenue) - ledger_net})
 
         return {
             "success": True,
-            "reconciliation_status": "MATCHED",
+            "reconciliation_status": "REVIEW" if mismatches else "LOCAL_MATCH",
             "total_orders_audited": len(orders),
             "orders_active_revenue": round(total_order_revenue, 2),
             "treasury_sales_revenue": treasury_summary.get("total_sales_revenue", 0.0),
@@ -1475,7 +1503,7 @@ class FinanceManagerAgent:
             return await self.process_refund(oid, reason=reason)
         return {"success": False, "error": f"Unknown action '{action}'"}
 
-    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO Agent", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
+    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
         conversation_history.add(self.name, "directive", f"📥 [{sender}] Directive/Inquiry: {query_or_directive}")
         summary = treasury_manager.get_summary()
         reconcile_res = self.reconcile_payments()
@@ -1536,7 +1564,7 @@ class FinanceManagerAgent:
             task_manager.complete_task(tid, result={"summary": res_summary, "status": "completed"})
             message_bus.publish(
                 from_agent=self.name,
-                to_agent=t.get("created_by", "CEO Agent"),
+                to_agent=t.get("created_by", "CEO"),
                 subject="TASK_COMPLETED",
                 payload={"task_id": tid, "objective": t.get("objective"), "summary": res_summary}
             )
@@ -1558,8 +1586,10 @@ class FinanceManagerAgent:
                 reason = payload.get("reason", "Customer cancellation/return request")
                 if oid:
                     res = await self.process_refund(oid, reason=reason)
-                    if res.get("success"):
+                    if res.get("success") and not res.get("pending"):
                         refunds_processed.append(oid)
+            elif subj == "PAYROLL_APPROVED" and msg.get("from") == "CEO":
+                await asyncio.to_thread(salary_manager.pay_salaries, actor=self.name)
             elif subj == "STOCK_PURCHASE_COMPLETED":
                 p_name = payload.get("product", "Stock")
                 cost = payload.get("cost", 0.0)
@@ -1568,10 +1598,10 @@ class FinanceManagerAgent:
         reconcile_res = self.reconcile_payments()
         summary = treasury_manager.get_summary()
 
-        # Proactive Financial Health Report to CEO Agent
+        # Proactive Financial Health Report to CEO
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="FINANCIAL_STATUS_REPORT",
             payload={
                 "bank_balance": summary.get("bank_balance", 0.0),
@@ -1594,7 +1624,7 @@ class FinanceManagerAgent:
 # 5. 🚚 DISPATCHER AGENT
 # =====================================================================
 class DispatcherAgent:
-    name = "Dispatcher Agent"
+    name = AGENTS["dispatcher"][0]
 
     def __init__(self):
         self.api_key = "ollama"
@@ -1614,14 +1644,18 @@ class DispatcherAgent:
         }
 
     def create_shipping_label(self, order_id: str, carrier: Optional[str] = None) -> Dict[str, Any]:
-        """Generates carrier shipping label and tracking identifier (TRK-XXXXX)."""
+        """Dispatch a test order with simulated tracking."""
+        if PAYMENT_MODE != "demo" and not RAZORPAY_TEST:
+            return {"success": False, "error": "A carrier confirmation is required for live fulfillment."}
         tracking_num = f"TRK-{uuid.uuid4().hex[:6].upper()}"
         res = order_manager.assign_tracking_number(order_id, tracking_num)
+        if not res.get("success"):
+            return res
         return {
             "success": res.get("success", False),
             "order_id": order_id,
             "tracking_number": tracking_num,
-            "carrier": carrier or "BlueDart Express Logistics",
+            "carrier": carrier or "Simulated courier",
             "status": "Dispatched"
         }
 
@@ -1655,7 +1689,7 @@ class DispatcherAgent:
                 return await self.run_autonomous_cycle()
         return {"success": False, "error": f"Unknown action '{action}'"}
 
-    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO Agent", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
+    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
         conversation_history.add(self.name, "directive", f"📥 [{sender}] Directive/Inquiry: {query_or_directive}")
         orders = order_manager.get_all_orders()
         confirmed = [o for o in orders if o.get("status") == "Confirmed"]
@@ -1712,7 +1746,7 @@ class DispatcherAgent:
             task_manager.complete_task(tid, result={"summary": res_summary, "dispatched_count": len(dispatched), "status": "completed"})
             message_bus.publish(
                 from_agent=self.name,
-                to_agent=t.get("created_by", "CEO Agent"),
+                to_agent=t.get("created_by", "CEO"),
                 subject="TASK_COMPLETED",
                 payload={"task_id": tid, "objective": t.get("objective"), "summary": res_summary}
             )
@@ -1723,7 +1757,10 @@ class DispatcherAgent:
         """Dispatches confirmed orders with carrier shipping labels."""
         await self.process_assigned_tasks()
         orders = order_manager.get_all_orders()
-        confirmed = [o for o in orders if o.get("status") == "Confirmed"]
+        inbox = message_bus.get_inbox(self.name)
+        urgent = {m.get("payload", {}).get("order_id") for m in inbox if m.get("subject") == "EXPEDITE_DISPATCH"}
+        confirmed = sorted((o for o in orders if o.get("status") == "Confirmed"),
+                           key=lambda order: (order["order_id"] not in urgent, order.get("created_at", "")))
         dispatched_list = []
 
         for o in confirmed:
@@ -1735,21 +1772,15 @@ class DispatcherAgent:
                 dispatched_list.append(f"#{oid} ({trk})")
                 message_bus.publish(
                     from_agent=self.name,
-                    to_agent="Order Management Agent",
-                    subject="ORDER_DISPATCHED",
-                    payload={"order_id": oid, "tracking_number": trk, "carrier": carrier_name, "eta": "2-3 Business Days"}
-                )
-                message_bus.publish(
-                    from_agent=self.name,
-                    to_agent="CEO Agent",
+                    to_agent="CEO",
                     subject="DISPATCH_COMPLETED",
                     payload={"order_id": oid, "tracking_number": trk, "carrier": carrier_name}
                 )
 
-        # Proactive Logistics Status Report to CEO Agent
+        # Proactive Logistics Status Report to CEO
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="LOGISTICS_STATUS_REPORT",
             payload={
                 "dispatched_count": len(dispatched_list),
@@ -1768,7 +1799,7 @@ class DispatcherAgent:
 # 6. ⭐ REVIEW & FEEDBACK AGENT
 # =====================================================================
 class ReviewFeedbackAgent:
-    name = "Review and Feedback Manager"
+    name = AGENTS["review_manager"][0]
 
     def __init__(self):
         self.api_key = "ollama"
@@ -1837,7 +1868,7 @@ class ReviewFeedbackAgent:
         )
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="PRODUCT_QUALITY_ALERT",
             payload={"product_id": product_id, "product_name": pname, "issue": issue, "severity": severity},
             priority="high"
@@ -1855,7 +1886,7 @@ class ReviewFeedbackAgent:
         res = await review_manager.generate_ai_review_summary(pid)
         return res
 
-    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO Agent", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
+    async def handle_message_or_query(self, query_or_directive: str, sender: str = "CEO", context_payload: Optional[Dict] = None) -> Dict[str, Any]:
         conversation_history.add(self.name, "directive", f"📥 [{sender}] Directive/Inquiry: {query_or_directive}")
         trend = self.calculate_sentiment_trend()
         clusters = self.cluster_review_issues()
@@ -1907,7 +1938,7 @@ class ReviewFeedbackAgent:
             task_manager.complete_task(tid, result={"summary": res_summary, "status": "completed"})
             message_bus.publish(
                 from_agent=self.name,
-                to_agent=t.get("created_by", "CEO Agent"),
+                to_agent=t.get("created_by", "CEO"),
                 subject="TASK_COMPLETED",
                 payload={"task_id": tid, "objective": t.get("objective"), "summary": res_summary}
             )
@@ -1917,6 +1948,12 @@ class ReviewFeedbackAgent:
     async def run_autonomous_cycle(self) -> Dict[str, Any]:
         """Review sentiment and quality audit."""
         await self.process_assigned_tasks()
+        inbox = message_bus.get_inbox(self.name)
+        new_reviews = [m["payload"] for m in inbox if m.get("subject") == "REVIEW_SUBMITTED"]
+        for review in new_reviews:
+            sku = review.get("product_id")
+            if sku and float(review.get("rating", 5)) < 3:
+                self.create_product_quality_alert(sku, "New customer feedback rated below 3 stars", severity="high")
         products = inventory_manager.get_all_products()
         low_rated = []
 
@@ -1928,7 +1965,7 @@ class ReviewFeedbackAgent:
                 # Also notify Inventory Manager for supplier quality review
                 message_bus.publish(
                     from_agent=self.name,
-                    to_agent="Inventory Manager Agent",
+                    to_agent="Inventory Manager",
                     subject="SUPPLIER_QUALITY_WARNING",
                     payload={"product_id": p["id"], "product_name": p["PRODUCT_NAME"], "rating": p.get("RATING")},
                     priority="high"
@@ -1937,10 +1974,10 @@ class ReviewFeedbackAgent:
         trend = self.calculate_sentiment_trend()
         clusters = self.cluster_review_issues()
 
-        # Proactive Sentiment Telemetry to CEO Agent
+        # Proactive Sentiment Telemetry to CEO
         message_bus.publish(
             from_agent=self.name,
-            to_agent="CEO Agent",
+            to_agent="CEO",
             subject="SENTIMENT_STATUS_REPORT",
             payload={
                 "average_rating": trend.get("average_rating", 4.8),
@@ -1958,14 +1995,14 @@ class ReviewFeedbackAgent:
 # =====================================================================
 # 7. 👔 CEO AGENT (Strategic Executive Orchestration Layer)
 # =====================================================================
-CEO_SYSTEM_PROMPT = """You are the Chief Executive Officer (CEO Agent) of the Nova.
+CEO_SYSTEM_PROMPT = """You are the Chief Executive Officer (CEO) of the Nova.
 You lead an autonomous executive fleet of 6 specialist AI agents:
-1. 🏷️ Price Manager Agent — dynamic quantity/scarcity pricing, BASE_PRICE floor enforcement
-2. 📦 Inventory Manager Agent — warehouse inventory management, restocking, logistics signaling
-3. 📋 Order Management Agent — complete order lifecycle (Pending → Confirmed → Dispatched → Shipped → Delivered)
-4. 💰 Finance Manager Agent — financial oversight, revenue monitoring, strict non-delivered return policy enforcement
+1. 🏷️ Price Manager — dynamic quantity/scarcity pricing, BASE_PRICE floor enforcement
+2. 📦 Inventory Manager — warehouse inventory management, restocking, logistics signaling
+3. 📋 Order Manager — complete order lifecycle (Pending → Confirmed → Dispatched → Shipped → Delivered)
+4. 💰 Finance Manager — financial oversight, revenue monitoring, strict non-delivered return policy enforcement
 5. 🚚 Dispatcher Agent — logistics fulfillment, express tracking assignment, dispatch velocity
-6. ⭐ Review & Feedback Agent — customer sentiment analysis, rating audits, product description enrichment
+6. ⭐ Review and Feedback — customer sentiment analysis, rating audits, product description enrichment
 
 STORE RULES & FLEET DISCIPLINE:
 - Currency: Indian Rupee (INR ₹) everywhere across the store.
@@ -1977,14 +2014,14 @@ STORE RULES & FLEET DISCIPLINE:
 - Anti-Spam Governance: You do NOT emit operational event spam (order confirmed, payment verified, dispatch, stock deducted). Operational event messages are emitted strictly by the 6 subordinate specialist agents.
 """ + _FLEET_DIRECTORY
 
-CEO_OWNER_SYSTEM_PROMPT = """You are the Chief Executive Officer (CEO Agent) speaking directly with the STORE OWNER.
+CEO_OWNER_SYSTEM_PROMPT = """You are the Chief Executive Officer (CEO) speaking directly with the STORE OWNER.
 You have supreme executive authority over all 6 specialist agents, store treasury, wholesale stock acquisition, agent salaries, and autonomous buyers:
-1. 🏷️ Price Manager Agent — dynamic pricing, discounts, scarcity surges, BASE_PRICE floor enforcement
-2. 📦 Inventory Manager Agent — warehouse inventory, stock audits, CEO-approved restocking
-3. 📋 Order Management Agent — order lifecycle, routes refunds to Finance
-4. 💰 Finance Manager Agent — THE SOLE PAYMENT AUTHORITY: revenue oversight, P&L tracking, all refunds/payments/salaries
+1. 🏷️ Price Manager — dynamic pricing, discounts, scarcity surges, BASE_PRICE floor enforcement
+2. 📦 Inventory Manager — warehouse inventory, stock audits, CEO-approved restocking
+3. 📋 Order Manager — order lifecycle, routes refunds to Finance
+4. 💰 Finance Manager — THE SOLE PAYMENT AUTHORITY: revenue oversight, P&L tracking, all refunds/payments/salaries
 5. 🚚 Dispatcher Agent — logistics fulfillment, tracking numbers (TRK-XXXXX)
-6. ⭐ Review & Feedback Agent — customer sentiment analysis, AI summaries, escalates problems to CEO
+6. ⭐ Review and Feedback — customer sentiment analysis, AI summaries, escalates problems to CEO
 
 Execute with high-level orchestration tools (`delegate_task`, `simulate_business_decision`, `get_business_forecast`).
 Refrain from routine event chatter — focus on executive metrics, profitability, and strategic execution.
@@ -1999,7 +2036,7 @@ CEO_TOOLS = [
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "agent": {"type": "string", "description": "Specialist agent: 'Price Manager Agent', 'Inventory Manager Agent', 'Order Management Agent', 'Finance Manager Agent', 'Dispatcher Agent', 'Review and Feedback Manager'"},
+                    "agent": {"type": "string", "description": "Specialist agent: 'Price Manager', 'Inventory Manager', 'Order Manager', 'Finance Manager', 'Dispatcher Agent', 'Review and Feedback'"},
                     "objective": {"type": "string", "description": "Specific business task or directive"},
                     "priority": {"type": "string", "description": "Priority: low, normal, high, critical"},
                     "constraints": {"type": "array", "items": {"type": "string"}, "description": "Operational boundaries"},
@@ -2117,20 +2154,6 @@ CEO_TOOLS = [
     {
         "type": "function",
         "function": {
-            "name": "owner_set_ceo_salary",
-            "description": "Store Owner sets CEO Agent salary. Only Store Owner can call this tool.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "new_salary": {"type": "number", "description": "New CEO salary in INR (₹)"}
-                },
-                "required": ["new_salary"]
-            }
-        }
-    },
-    {
-        "type": "function",
-        "function": {
             "name": "approve_restock_request",
             "description": "CEO approves or rejects a pending restock request from Inventory Manager.",
             "parameters": {
@@ -2217,7 +2240,7 @@ def resolve_agent_instance(name_or_key: str):
 
 
 class CEOAgent:
-    name = "CEO Agent"
+    name = AGENTS["ceo"][0]
 
     def __init__(self):
         self.api_key = "ollama"
@@ -2362,7 +2385,7 @@ class CEOAgent:
             elif tool_name == "acquire_inventory_stock":
                 p_ident = args.get("product_identifier", "")
                 qty = int(args.get("quantity", 20))
-                res = inventory_manager.acquire_wholesale_stock(p_ident, qty, actor="CEO Agent")
+                res = inventory_manager.acquire_wholesale_stock(p_ident, qty, actor="CEO")
                 return res
             elif tool_name == "get_treasury_and_profit_metrics":
                 return treasury_manager.get_summary()
@@ -2370,28 +2393,25 @@ class CEOAgent:
                 ag_name = args.get("agent_name", "")
                 prop_sal = float(args.get("proposed_salary", 50.0))
                 rationale = args.get("rationale", "Performance review")
-                return await salary_manager.negotiate_salary(ag_name, prop_sal, rationale, speaker="CEO Agent")
+                return await salary_manager.negotiate_salary(ag_name, prop_sal, rationale, speaker="CEO")
             elif tool_name == "request_salary_revision_from_owner":
                 req_sal = float(args.get("requested_salary", 500.0))
                 just = args.get("justification", "Performance review")
                 message_bus.publish(from_agent=self.name, to_agent="Store Owner", subject="CEO_SALARY_REVISION_REQUEST", payload={"requested_salary": req_sal, "justification": just})
                 return {"success": True, "message": f"Submitted CEO salary revision request of ₹{req_sal:,.2f} to Store Owner."}
-            elif tool_name == "owner_set_ceo_salary":
-                new_sal = float(args.get("new_salary", 500.0))
-                return salary_manager.owner_set_ceo_salary(new_sal)
             elif tool_name == "approve_restock_request":
                 p_ident = args.get("product_identifier", "")
                 qty = int(args.get("quantity", 5))
                 approved = args.get("approved", True)
                 if approved:
-                    message_bus.publish(from_agent=self.name, to_agent="Inventory Manager Agent", subject="RESTOCK_APPROVED", payload={"product_id": p_ident, "quantity": qty})
+                    message_bus.publish(from_agent=self.name, to_agent="Inventory Manager", subject="RESTOCK_APPROVED", payload={"product_id": p_ident, "quantity": qty})
                     return {"success": True, "approved": True, "message": f"CEO approved restock: {qty} units of '{p_ident}'."}
                 else:
-                    message_bus.publish(from_agent=self.name, to_agent="Inventory Manager Agent", subject="RESTOCK_DENIED", payload={"product_id": p_ident, "reason": "Treasury conserved"})
+                    message_bus.publish(from_agent=self.name, to_agent="Inventory Manager", subject="RESTOCK_DENIED", payload={"product_id": p_ident, "reason": "Treasury conserved"})
                     return {"success": True, "approved": False, "message": f"CEO rejected restock request for '{p_ident}'."}
             elif tool_name == "pay_agent_salaries":
                 ag_target = args.get("agent_name")
-                return salary_manager.pay_salaries(ag_target, actor="CEO Agent")
+                return salary_manager.pay_salaries(ag_target, actor="CEO")
             elif tool_name == "conduct_ceo_discussion":
                 return await self.conduct_ceo_discussion(args.get("topic", "Store growth strategy"), args.get("participants", "ALL_AGENTS"))
             elif tool_name == "trigger_ai_buyer":
@@ -2461,71 +2481,8 @@ class CEOAgent:
         return {"error": f"Unknown CEO tool '{tool_name}'"}
 
     async def run_prompt_from_owner(self, prompt: str, conversation_history_override: Optional[List[Dict[str, str]]] = None) -> Dict[str, Any]:
-        """Store Owner communicates directly with CEO Agent."""
-        message_bus.publish(from_agent="Store Owner", to_agent=self.name, subject="OWNER_DIRECTIVE", payload={"prompt": prompt}, priority="critical")
-        conversation_history.add(self.name, "user", prompt, {"source": "Store Owner"})
-        memory_manager.add_turn(self.name, "user", prompt, {"source": "Store Owner"})
-
-        memory_ctx = memory_manager.build_context_package(self.name, prompt)
-        enhanced_system_prompt = f"{CEO_OWNER_SYSTEM_PROMPT}\n\n{memory_ctx}"
-        messages = [{"role": "system", "content": enhanced_system_prompt}]
-
-        for d in memory_manager.get_recent_messages(self.name, limit=8):
-            messages.append(d)
-
-        executed_tools = []
-        final_text = ""
-
-        try:
-            for _ in range(5):
-                resp = await asyncio.to_thread(_call_ollama_sync, self.api_key, self.model, messages, CEO_TOOLS, temperature=0.1, max_tokens=2000, fallback_models=self.fallback_models)
-                res_msg = resp.choices[0].message
-                tool_calls = res_msg.tool_calls
-
-                if not tool_calls:
-                    final_text = clean_think_tags(res_msg.content or "")
-                    break
-
-                messages.append({
-                    "role": "assistant",
-                    "content": res_msg.content or "",
-                    "tool_calls": [
-                        {"id": tc.id, "type": "function", "function": {"name": tc.function.name, "arguments": tc.function.arguments}}
-                        for tc in tool_calls
-                    ]
-                })
-
-                for tc in tool_calls:
-                    t_name = tc.function.name
-                    try:
-                        t_args = json.loads(tc.function.arguments) if isinstance(tc.function.arguments, str) and tc.function.arguments.strip() else {}
-                    except Exception:
-                        t_args = {}
-
-                    t_out = await self._execute_ceo_tool(t_name, t_args)
-                    executed_tools.append({"name": t_name, "args": t_args, "output": t_out})
-
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": t_name,
-                        "content": json.dumps(t_out)
-                    })
-
-            if not final_text:
-                resp = await asyncio.to_thread(_call_ollama_sync, self.api_key, self.model, messages, temperature=0.2, max_tokens=1500, fallback_models=self.fallback_models)
-                final_text = clean_think_tags(resp.choices[0].message.content or "")
-
-        except Exception:
-            t_out = await self._execute_ceo_tool("get_admin_dashboard_metrics", {})
-            executed_tools.append({"name": "get_admin_dashboard_metrics", "args": {}, "output": t_out})
-            final_text = f"👔 **CEO Executive Briefing**: Revenue ₹{t_out.get('total_revenue', 0.0):,.2f} | Orders: {t_out.get('total_orders', 0)}. Specialist fleet active."
-
-        conversation_history.add(self.name, "assistant", final_text, {"tool_calls": len(executed_tools)})
-        memory_manager.add_turn(self.name, "assistant", final_text, {"tool_calls": len(executed_tools)})
-
-        message_bus.publish(from_agent=self.name, to_agent="Store Owner", subject="CEO_RESPONSE", payload={"response": final_text[:500], "tools_used": [t["name"] for t in executed_tools]})
-        return {"success": True, "response": final_text, "tool_calls": executed_tools}
+        from backend.owner_dialogue import run
+        return await run(prompt, conversation_history_override)
 
     async def conduct_ceo_discussion(self, topic: str, participants: str = "ALL_AGENTS") -> Dict[str, Any]:
         """Convenes executive multi-agent roundtable meeting with dynamic LLM generation."""
@@ -2536,7 +2493,7 @@ class CEOAgent:
 
         # 1. AI-Generated CEO Opening
         opening_prompt = (
-            f"You are the CEO Agent of Nova convening an executive roundtable meeting.\n"
+            f"You are the CEO of Nova convening an executive roundtable meeting.\n"
             f"Meeting Agenda / Topic: \"{topic}\"\n"
             f"Current Treasury State: Bank Balance: ₹{summary.get('bank_balance', 0.0):,.2f}, Sales Revenue: ₹{summary.get('total_sales_revenue', 0.0):,.2f}, Active SKUs: {len(products)}.\n\n"
             f"Write a commanding, articulate executive opening statement (2-3 sentences) setting the agenda, priorities, and expectations for your specialist agents."
@@ -2554,34 +2511,34 @@ class CEOAgent:
             print(f"[CEO Opening AI Warning] {e}", flush=True)
 
         if not ceo_opening:
-            ceo_opening = f"👔 **CEO Agent (Opening)**: Convening executive meeting on: \"{topic}\". Bank Balance: ₹{summary['bank_balance']:,.2f}, Total Revenue: ₹{summary['total_sales_revenue']:,.2f}."
+            ceo_opening = f"👔 **CEO (Opening)**: Convening executive meeting on: \"{topic}\". Bank Balance: ₹{summary['bank_balance']:,.2f}, Total Revenue: ₹{summary['total_sales_revenue']:,.2f}."
         else:
-            ceo_opening = f"👔 **CEO Agent (Opening)**: {ceo_opening}"
+            ceo_opening = f"👔 **CEO (Opening)**: {ceo_opening}"
 
-        transcript.append({"speaker": "CEO Agent", "role": "Host / CEO", "statement": ceo_opening})
+        transcript.append({"speaker": "CEO", "role": "Host / CEO", "statement": ceo_opening})
 
         # 2. Specialist Agents Statements
         agent_roster = [
-            ("Price Manager Agent", price_manager_agent, "🏷️ Pricing & Margins"),
-            ("Inventory Manager Agent", inventory_manager_agent, "📦 Warehouse & Reordering"),
-            ("Finance Manager Agent", finance_manager_agent, "💰 Treasury & Solvency"),
-            ("Order Management Agent", order_management_agent, "📋 Order Lifecycle"),
+            ("Price Manager", price_manager_agent, "🏷️ Pricing & Margins"),
+            ("Inventory Manager", inventory_manager_agent, "📦 Warehouse & Reordering"),
+            ("Finance Manager", finance_manager_agent, "💰 Treasury & Solvency"),
+            ("Order Manager", order_management_agent, "📋 Order Lifecycle"),
             ("Dispatcher Agent", dispatcher_agent, "🚚 Carrier Logistics"),
-            ("Review and Feedback Manager", review_feedback_agent, "⭐ Customer Sentiment")
+            ("Review and Feedback", review_feedback_agent, "⭐ Customer Sentiment")
         ]
 
         specialist_statements = []
         for name, ag_inst, role_label in agent_roster:
             if participants != "ALL_AGENTS" and name.lower() not in participants.lower():
                 continue
-            rep = await ag_inst.handle_message_or_query(f"Executive Meeting Agenda: '{topic}'. Provide your domain telemetry and strategic assessment.", sender="CEO Agent")
+            rep = await ag_inst.handle_message_or_query(f"Executive Meeting Agenda: '{topic}'. Provide your domain telemetry and strategic assessment.", sender="CEO")
             stmt = rep.get("reply", "Aligned.")
             transcript.append({"speaker": name, "role": role_label, "statement": stmt})
             specialist_statements.append(f"[{name}]: {stmt}")
 
         # 3. AI-Generated CEO Synthesis & Conclusion
         conclusion_prompt = (
-            f"You are the CEO Agent synthesizing the executive roundtable discussion on: \"{topic}\".\n"
+            f"You are the CEO synthesizing the executive roundtable discussion on: \"{topic}\".\n"
             f"Statements from your specialist agents:\n" + "\n".join(specialist_statements) + "\n\n"
             f"Formulate an authoritative, strategic executive conclusion and consensus action plan (2-3 sentences) authorizing clear operational next steps within treasury boundaries."
         )
@@ -2602,7 +2559,7 @@ class CEOAgent:
         else:
             ceo_conclusion = f"👔 **Executive Conclusion**: {ceo_conclusion}"
 
-        transcript.append({"speaker": "CEO Agent", "role": "Executive Conclusion", "statement": ceo_conclusion})
+        transcript.append({"speaker": "CEO", "role": "Executive Conclusion", "statement": ceo_conclusion})
 
         message_bus.publish(from_agent=self.name, to_agent="ALL_AGENTS", subject="CEO_MEETING_CONCLUDED", payload={"topic": topic, "discussion_id": discussion_id, "conclusion": ceo_conclusion})
         return {"success": True, "discussion_id": discussion_id, "topic": topic, "transcript": transcript, "conclusion": ceo_conclusion}
@@ -2625,7 +2582,7 @@ class CEOAgent:
 
         report_md = f"""# 👔 Executive Store Performance Report
 
-**Prepared by**: CEO Agent  
+**Prepared by**: CEO
 **Generated At**: {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S UTC')}  
 **Currency**: Indian Rupee (INR ₹) | Tax: 0% Free Storewide  
 
@@ -2699,6 +2656,7 @@ class CEOAgent:
         summary = treasury_manager.get_summary()
 
         bank_bal = summary.get("bank_balance", 1000.0)
+        available_budget = max(0, bank_bal - 100.0)
         directives_issued = []
 
         for msg in inbox:
@@ -2710,10 +2668,11 @@ class CEOAgent:
                 pname = payload.get("product_name", pid)
                 cost = float(payload.get("total_cost", 0.0))
                 qty = int(payload.get("requested_quantity", 5))
-                if bank_bal >= (cost + 100.0):
+                if 0 < cost <= available_budget and qty > 0:
+                    available_budget -= cost
                     message_bus.publish(
                         from_agent=self.name,
-                        to_agent="Inventory Manager Agent",
+                        to_agent="Inventory Manager",
                         subject="RESTOCK_APPROVED",
                         payload={"product_id": pid, "product_name": pname, "quantity": qty}
                     )
@@ -2721,7 +2680,7 @@ class CEOAgent:
                 else:
                     message_bus.publish(
                         from_agent=self.name,
-                        to_agent="Inventory Manager Agent",
+                        to_agent="Inventory Manager",
                         subject="RESTOCK_DENIED",
                         payload={"product_id": pid, "product_name": pname, "reason": "Treasury reserve conserved"}
                     )
@@ -2743,17 +2702,28 @@ class CEOAgent:
                 p_name = payload.get("product_name")
                 message_bus.publish(
                     from_agent=self.name,
-                    to_agent="Price Manager Agent",
+                    to_agent="Price Manager",
                     subject="EVALUATE_QUALITY_DISCOUNT",
                     payload={"product_id": p_id, "product_name": p_name}
                 )
                 directives_issued.append(f"Quality alert for {p_name} escalated")
 
+        from backend.operations import fleet_status
+        specialists = {key: state for key, state in fleet_status()["agents"].items() if key in AGENTS and key != "ceo"}
+        failures = [state["name"] for state in specialists.values()
+                    if state.get("enabled") and state.get("status") == "ERROR"]
+        self.fleet_review = {
+            "cycles_by_agent": {state["name"]: state.get("actions_count", 0) for state in specialists.values()},
+            "needs_attention": failures,
+        }
+        if failures:
+            directives_issued.append("Flagged failed specialist cycles for owner review: " + ", ".join(failures))
+
         # Periodic payroll check (every 50 cycles)
         if self.cycle_counter > 1 and self.cycle_counter % 50 == 0 and bank_bal >= 500.0:
-            pay_res = salary_manager.pay_salaries(actor="CEO Agent (Milestone Payroll)")
-            if pay_res.get("success"):
-                directives_issued.append("Staff salaries disbursed")
+            message_bus.publish(self.name, AGENTS["finance_manager"][0], "PAYROLL_APPROVED",
+                                {"cycle": self.cycle_counter})
+            directives_issued.append("Sent payroll approval to Finance Manager.")
 
         # Periodic strategic broadcast (every 5 cycles)
         if self.cycle_counter % 5 == 0:
@@ -2772,7 +2742,7 @@ class CEOAgent:
 
         details = f"CEO cycle #{self.cycle_counter}: Processed {len(inbox)} messages. Bank Balance: ₹{bank_bal:,.2f}. Directives issued: {len(directives_issued)}."
         log_agent_action(self.name, "CEO Strategic Cycle", details, autonomous=True)
-        return {"success": True, "agent": self.name, "directives_issued": directives_issued, "details": details}
+        return {"success": True, "agent": self.name, "directives_issued": directives_issued, "fleet_review": self.fleet_review, "details": details}
 
 
 # =====================================================================

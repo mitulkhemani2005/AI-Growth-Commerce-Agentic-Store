@@ -3,7 +3,7 @@ from backend.config import AI_ENABLED
 Customer AI Commerce Agent ('Nova')
 ===================================
 Autonomous customer-facing AI agent for the Nova.
-Powered by local Ollama LLM (qwen2.5:7b / llama3.1:8b) with native high-level tool calling.
+Powered by local Ollama LLM (qwen3:0.6b / llama3.1:8b) with native high-level tool calling.
 
 Capabilities:
   - Product Catalog Discovery & Multi-Factor Filtering
@@ -23,8 +23,8 @@ import json
 import time
 import asyncio
 from typing import List, Dict, Any, Optional
+from uuid import UUID
 from dotenv import load_dotenv
-from openai import AsyncOpenAI, OpenAI
 
 # Backend Managers & Infrastructure
 from backend.inventory_manager import inventory_manager
@@ -43,7 +43,7 @@ load_dotenv()
 # =====================================================================
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b")
+DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:0.6b")
 
 DEFAULT_MODELS = [
     DEFAULT_MODEL,
@@ -438,7 +438,7 @@ AGENT_TOOLS: List[Dict[str, Any]] = [
         "type": "function",
         "function": {
             "name": "request_order_refund",
-            "description": "Submit a refund request for an order. Routes to Finance Manager Agent (the sole payment authority).",
+            "description": "Submit a refund request for an order. Routes to Finance Manager (the sole payment authority).",
             "parameters": {
                 "type": "object",
                 "properties": {
@@ -614,18 +614,6 @@ class CommerceAgent:
         self.api_key = api_key or "ollama"
         self.model = model
         self.fallback_models = fallback_models or DEFAULT_MODELS
-        self.client: Optional[AsyncOpenAI] = None
-        self.sync_client: Optional[OpenAI] = None
-        self._init_client()
-
-    def _init_client(self):
-        try:
-            self.client = AsyncOpenAI(base_url=self.base_url, api_key=self.api_key)
-            self.sync_client = OpenAI(base_url=self.base_url, api_key=self.api_key)
-        except Exception as e:
-            print(f"[Customer AI] Ollama client init warning: {e}", flush=True)
-            self.client = None
-            self.sync_client = None
 
     async def _call_llm_with_fallback(
         self,
@@ -635,16 +623,13 @@ class CommerceAgent:
         temperature: float = 0.1,
         max_tokens: int = 2500
     ):
-        """Asynchronously calls local Ollama LLM with automatic model fallback."""
-        # Model fallback used to silently load unrelated models, violating the
-        # one-local-model / GPU-only contract and making failures look random.
-        # Opt in explicitly only when debugging a local installation.
+        """Run a bounded request on the configured local model."""
         if not AI_ENABLED or os.getenv("AI_RUNTIME_AVAILABLE", "true") != "true":
             raise RuntimeError("Local AI is disabled; using catalog tools.")
         from backend.llm_runtime import complete_chat
         return await asyncio.to_thread(complete_chat, model=self.model, messages=messages, tools=tools,
                                        tool_choice=tool_choice, temperature=temperature, max_tokens=max_tokens,
-                                       base_url=self.base_url, api_key=self.api_key)
+                                       base_url=self.base_url, api_key=self.api_key, interactive=True)
 
     def _execute_raw_tool(self, tool_name: str, tool_args: Dict[str, Any], user_id: str = "user_alex") -> Dict[str, Any]:
         """Dispatches and executes backend tools with policy checks and argument parsing."""
@@ -752,8 +737,8 @@ class CommerceAgent:
                         "available_sizes": size_options,
                         "average_rating": prod.get("RATING", 4.8),
                         "description": prod.get("DESCRIPTION", "Premium quality engineering designed for performance."),
-                        "ai_review_summary": prod.get("AI_REVIEW_SUMMARY") or rev_data.get("ai_summary", ""),
-                        "recent_reviews": rev_data.get("reviews", [])[:3]
+                        "ai_review_summary": prod.get("AI_REVIEW_SUMMARY") or "",
+                        "recent_reviews": rev_data[:3]
                     }
                 return {"found": False, "error": f"Product '{ident}' not found in catalog."}
 
@@ -797,21 +782,7 @@ class CommerceAgent:
             # 6. Apply Coupon
             elif tool_name == "apply_coupon":
                 code = str(tool_args.get("coupon_code", "")).upper().strip()
-                valid_coupons = {
-                    "GROWTH10": 10.0,
-                    "TECH15": 15.0,
-                    "VIP20": 20.0,
-                    "NOVA5": 5.0
-                }
-                if code in valid_coupons:
-                    disc = valid_coupons[code]
-                    return {
-                        "success": True,
-                        "coupon": code,
-                        "discount_percentage": disc,
-                        "message": f"Coupon '{code}' applied! You get {disc}% off your order total at checkout."
-                    }
-                return {"success": False, "error": f"Coupon code '{code}' is invalid or expired."}
+                return cart_manager.apply_coupon(user_id, code)
 
             # 7. Get Personalized Offers
             elif tool_name == "get_personalized_offers":
@@ -827,15 +798,8 @@ class CommerceAgent:
             # 8. Reserve Cart Inventory
             elif tool_name == "reserve_cart_inventory":
                 cart = cart_manager.get_cart(user_id)
-                reserved = []
-                for item in cart.get("items", []):
-                    reserved.append(f"{item.get('quantity', 1)}x {item.get('PRODUCT_NAME')}")
-                return {
-                    "success": True,
-                    "reserved_items": reserved,
-                    "reservation_window": "15 minutes",
-                    "message": f"Reserved stock for {len(reserved)} item(s) in your cart for 15 minutes."
-                }
+                from backend.reservations import reserve
+                return reserve("cart:" + user_id, user_id, cart)
 
             # 9. Get Delivery Estimate
             elif tool_name == "get_delivery_estimate":
@@ -878,7 +842,7 @@ class CommerceAgent:
                 from backend.admin_agents import message_bus
                 message_bus.publish(
                     from_agent="Customer Agent (Nova)",
-                    to_agent="CEO Agent",
+                    to_agent="CEO",
                     subject="CUSTOMER_SUPPORT_TICKET",
                     payload={"issue_type": itype, "message": msg, "order_id": oid, "user_id": user_id}
                 )
@@ -1019,7 +983,7 @@ class CommerceAgent:
                     reason=tool_args.get("reason", "Customer requested cancellation")
                 )
 
-            # 21. Request Order Refund (Routed to Finance Manager Agent)
+            # 21. Request Order Refund (Routed to Finance Manager)
             elif tool_name == "request_order_refund":
                 order_id = tool_args.get("order_id")
                 if not order_id:
@@ -1051,7 +1015,7 @@ class CommerceAgent:
                 from backend.admin_agents import message_bus as admin_message_bus
                 admin_message_bus.publish(
                     from_agent="Customer Agent (Nova)",
-                    to_agent="Finance Manager Agent",
+                    to_agent="Finance Manager",
                     subject="REFUND_REQUEST",
                     payload={
                         "order_id": order_id,
@@ -1067,7 +1031,7 @@ class CommerceAgent:
                     "message": f"💰 Refund request for Order {order_id} has been routed to the Finance Manager for processing. The Finance Manager will evaluate eligibility and process your refund.",
                     "order_id": order_id,
                     "order_status": order_status,
-                    "routed_to": "Finance Manager Agent"
+                    "routed_to": "Finance Manager"
                 }
 
             # 22. Submit Verified Product Review
@@ -1148,6 +1112,10 @@ class CommerceAgent:
 
     def execute_tool(self, tool_name: str, tool_args: Dict[str, Any], user_id: str = "user_alex") -> Dict[str, Any]:
         """Public tool execution entrypoint with telemetry logging and RL update."""
+        if tool_name in {"track_order", "cancel_order", "request_order_refund"} and tool_args.get("order_id"):
+            order = order_manager.get_order_by_id(tool_args["order_id"])
+            if not order or order.get("user_id") != user_id:
+                return {"success": False, "error": "Order unavailable."}
         start_t = time.time()
         res = self._execute_raw_tool(tool_name, tool_args, user_id=user_id)
         duration_ms = (time.time() - start_t) * 1000.0
@@ -1159,7 +1127,7 @@ class CommerceAgent:
             duration_ms=duration_ms,
             success=is_success,
             error=res.get("error") if isinstance(res, dict) else None,
-            details=str(tool_args)[:150]
+            details="Arguments validated by the store"
         )
 
         try:
@@ -1174,7 +1142,7 @@ class CommerceAgent:
             memory_manager.record_episode(
                 self.name,
                 action=f"tool:{tool_name}",
-                outcome=str(res)[:200],
+                outcome="success" if is_success else "failed",
                 reward=reward,
                 metadata={"user_id": user_id}
             )
@@ -1187,329 +1155,12 @@ class CommerceAgent:
         self,
         prompt: str,
         user_id: str = "user_alex",
-        conversation_history: Optional[List[Dict[str, str]]] = None
+        conversation_history: Optional[List[Dict[str, str]]] = None,
+        *,
+        session_id: UUID | None = None,
     ) -> Dict[str, Any]:
-        """Executes customer prompt through tool calling with hybrid memory context."""
-        # Product discovery is an inventory query. Ground it before allowing a
-        # small local model to broaden filters or invent unrelated recommendations.
-        text = prompt.lower()
-        category = next((value for words, value in [
-            (("laptop", "workstation", "ultrabook"), "Laptops"),
-            (("smartphone", "mobile", "phone"), "Mobiles"),
-            (("headphone", "earbud", "speaker", "audio", "microphone"), "Audio"),
-            (("accessor", "charger", "keyboard", "mouse", "backpack", "watch", "powerbank"), "Accessories")
-        ] if any(word in text for word in words)), None)
-        discovery = any(word in text for word in ["show", "find", "search", "recommend", "looking for", "which", "need"])
-        purchasing = any(word in text for word in ["checkout", "auto pay", "autopay", "ap2", "place order", "add to", "buy now"])
-        if category and discovery and not purchasing:
-            filters = {"product_type": category, "in_stock_only": "in stock" in text}
-            budget = re.search(r"(?:under|below|less than|up to)\s*(?:₹|rs\.?|inr)?\s*([\d,]+)", text)
-            if budget:
-                filters["max_price"] = float(budget.group(1).replace(",", ""))
-            subtype = next((word for word in ["earbud", "headphone", "speaker", "charger", "keyboard", "mouse", "backpack", "watch", "powerbank"] if word in text), None)
-            if subtype:
-                filters["query"] = subtype
-            output = self.execute_tool("search_inventory", filters, user_id=user_id)
-            products = output.get("products", [])
-            if products:
-                lines = [f"- **{p['PRODUCT_NAME']}** — ₹{float(p['PRICE']):,.2f} · {p.get('PRODUCT_SIZE', 'Standard')} · {p.get('STOCK_REMAINING', 0)} in stock" for p in products[:6]]
-                answer = f"Here are {len(products)} matching {category.lower()} from the live catalog:\n\n" + "\n".join(lines)
-            else:
-                answer = "No products currently match those filters. Try another budget or category."
-            memory_name = f"{self.name}:{user_id}"
-            memory_manager.add_turn(memory_name, "user", prompt, {"user_id": user_id})
-            memory_manager.add_turn(memory_name, "assistant", answer, {"user_id": user_id})
-            trace = {"name": "search_inventory", "args": filters, "output": output}
-            return {"response": answer, "tool_calls": [trace], "cart": cart_manager.get_cart(user_id),
-                    "orders": order_manager.get_orders_by_user(user_id), "checkout_payload": None,
-                    "action_data": {"searched_products": products}, "response_source": "live_inventory"}
-
-        memory_name = f"{self.name}:{user_id}"
-        memory_manager.add_turn(memory_name, "user", prompt, {"user_id": user_id})
-        memory_ctx = memory_manager.build_context_package(memory_name, prompt)
-        rl_guidance = rl_manager.get_agent_guidance(self.name, {"user_id": user_id})
-
-        enhanced_system_prompt = f"{SYSTEM_PROMPT}\n\n{memory_ctx}\n{rl_guidance}"
-        messages: List[Dict[str, Any]] = [{"role": "system", "content": enhanced_system_prompt}]
-
-        all_dialogue = memory_manager.get_recent_messages(memory_name, limit=10)
-        for d in all_dialogue:
-            messages.append(d)
-
-        executed_tools_trace: List[Dict[str, Any]] = []
-        action_data: Dict[str, Any] = {}
-        final_text = ""
-        MAX_TOOL_TURNS = 5
-
-        try:
-            for _turn in range(MAX_TOOL_TURNS):
-                response = await self._call_llm_with_fallback(
-                    messages=messages,
-                    tools=AGENT_TOOLS,
-                    tool_choice="auto",
-                    temperature=0.1,
-                    max_tokens=1500
-                )
-
-                response_message = response.choices[0].message
-                tool_calls = response_message.tool_calls
-
-                if not tool_calls:
-                    final_text = clean_think_tags(response_message.content or "")
-                    break
-
-                messages.append({
-                    "role": "assistant",
-                    "content": response_message.content or "",
-                    "tool_calls": [
-                        {
-                            "id": tc.id,
-                            "type": "function",
-                            "function": {
-                                "name": tc.function.name,
-                                "arguments": tc.function.arguments
-                            }
-                        }
-                        for tc in tool_calls
-                    ]
-                })
-
-                for tc in tool_calls:
-                    fname = tc.function.name
-                    raw_args = tc.function.arguments
-                    try:
-                        fargs = json.loads(raw_args) if isinstance(raw_args, str) and raw_args.strip() else (raw_args if isinstance(raw_args, dict) else {})
-                    except Exception:
-                        fargs = {}
-
-                    tool_output = self.execute_tool(fname, fargs, user_id=user_id)
-                    executed_tools_trace.append({
-                        "name": fname,
-                        "args": fargs,
-                        "output": tool_output
-                    })
-
-                    if fname in ["add_to_cart", "batch_add_to_cart", "remove_from_cart", "clear_cart", "view_cart", "purchase_assistant", "autonomous_agent_pay"]:
-                        action_data["cart"] = cart_manager.get_cart(user_id)
-                    if fname == "autonomous_agent_pay":
-                        action_data["autonomous_agent_pay"] = tool_output
-                        if tool_output.get("order"):
-                            action_data["order"] = tool_output.get("order")
-                            action_data["latest_order"] = tool_output.get("order")
-                            action_data["orders"] = order_manager.get_orders_by_user(user_id)
-                    if fname in ["trigger_razorpay_checkout", "purchase_assistant"]:
-                        action_data["cart"] = cart_manager.get_cart(user_id)
-                        if tool_output.get("needs_razorpay_checkout") or tool_output.get("checkout", {}).get("needs_razorpay_checkout"):
-                            action_data["checkout_payload"] = tool_output.get("checkout") or tool_output
-                    elif fname in ["request_order_refund", "cancel_order", "view_order_history", "track_order"]:
-                        action_data["orders"] = order_manager.get_orders_by_user(user_id)
-                    elif fname == "search_inventory":
-                        action_data["searched_products"] = tool_output.get("products", [])
-                    elif fname == "get_product_details" and tool_output.get("found"):
-                        action_data["product_details"] = tool_output.get("product")
-
-                    messages.append({
-                        "role": "tool",
-                        "tool_call_id": tc.id,
-                        "name": fname,
-                        "content": json.dumps(tool_output)
-                    })
-
-                tool_names_run = [t["name"] for t in executed_tools_trace]
-                if any(t in tool_names_run for t in [
-                    "trigger_razorpay_checkout", "autonomous_agent_pay", "purchase_assistant", "get_product_details",
-                    "track_order", "request_order_refund", "cancel_order", "submit_product_review"
-                ]):
-                    break
-
-            if not final_text and executed_tools_trace:
-                final_response = await self._call_llm_with_fallback(
-                    messages=messages,
-                    tools=None,
-                    tool_choice=None,
-                    temperature=0.2,
-                    max_tokens=1500
-                )
-                final_text = clean_think_tags(final_response.choices[0].message.content or "")
-
-        except Exception as e:
-            print(f"[Customer AI] Fallback router triggered for: '{prompt}' (Reason: {e})", flush=True)
-            final_text, fallback_tools = self._execute_fallback_routing(prompt, user_id, action_data)
-            executed_tools_trace.extend(fallback_tools)
-
-        # Tool-capable local models can occasionally narrate an intended action
-        # instead of emitting a tool call.  A commerce request must change or
-        # inspect real store state, never merely claim it will do so.  Route
-        # these requests deterministically so the chat pipeline remains useful
-        # even when the model elects not to call a function.
-        product_intent_terms = (
-            "show", "find", "search", "recommend", "compare", "under ",
-            "product", "phone", "laptop", "earbud", "headphone", "speaker",
-            "watch", "cart", "buy", "checkout", "order", "track", "refund"
-        )
-        if not executed_tools_trace and any(term in prompt.lower() for term in product_intent_terms):
-            final_text, fallback_tools = self._execute_fallback_routing(prompt, user_id, action_data)
-            executed_tools_trace.extend(fallback_tools)
-
-        # Checkout Intent Guard (AP2 vs Standard Razorpay Modal)
-        prompt_lower = prompt.lower()
-        is_ap2_intent = any(k in prompt_lower for k in [
-            "ap2", "auto pay", "autopay", "agent pay", "autonomous pay", "auto-pay", "1-click", "one click"
-        ])
-        is_checkout_intent = is_ap2_intent or any(k in prompt_lower for k in [
-            "checkout", "pay", "buy", "place order", "order now", "purchase",
-            "proceed to payment", "razorpay", "complete order", "pay for my cart",
-            "order my cart", "buy this", "buy now", "take my money", "open checkout",
-            "order the phone", "order it", "final", "findal", "buy the",
-            "get me", "take this", "i want this", "i will take"
-        ])
-
-        if is_checkout_intent and not action_data.get("checkout_payload") and not action_data.get("autonomous_agent_pay"):
-            current_cart = cart_manager.get_cart(user_id)
-            if not current_cart.get("items"):
-                resolved_p = _resolve_product_from_text_or_history(prompt, conversation_history)
-                if resolved_p:
-                    add_out = self.execute_tool("add_to_cart", {"product_name_or_id": resolved_p["id"], "quantity": 1}, user_id=user_id)
-                    executed_tools_trace.append({"name": "add_to_cart", "args": {"product_name_or_id": resolved_p["id"], "quantity": 1}, "output": add_out})
-                    action_data["cart"] = cart_manager.get_cart(user_id)
-                    current_cart = action_data["cart"]
-
-            if current_cart.get("items"):
-                if is_ap2_intent:
-                    ap2_res = self.execute_tool("autonomous_agent_pay", {}, user_id=user_id)
-                    executed_tools_trace.append({
-                        "name": "autonomous_agent_pay",
-                        "args": {},
-                        "output": ap2_res
-                    })
-                    action_data["autonomous_agent_pay"] = ap2_res
-                    action_data["cart"] = cart_manager.get_cart(user_id)
-                    if ap2_res.get("order"):
-                        action_data["order"] = ap2_res.get("order")
-                        action_data["latest_order"] = ap2_res.get("order")
-                    action_data["orders"] = order_manager.get_orders_by_user(user_id)
-                    if ap2_res.get("success"):
-                        total_amount = ap2_res.get("amount", current_cart.get("estimated_total", 0.0))
-                        final_text = (
-                            f"🤖 **AP2 Autonomous Payment Executed Successfully!**\n\n"
-                            f"• **Order ID:** `#{ap2_res.get('order_id')}`\n"
-                            f"• **Razorpay Payment ID:** `{ap2_res.get('razorpay_payment_id')}`\n"
-                            f"• **Total Paid:** **₹{total_amount:,.2f}** (0% Tax)\n"
-                            f"• **Payment Protocol:** Pre-authorized AP2 Cryptographic Mandate on Razorpay\n\n"
-                            f"Your payment has been verified by the **Finance Manager Agent** and dispatched to the fleet!"
-                        )
-                    else:
-                        final_text = f"❌ AP2 Payment failed: {ap2_res.get('error', 'Mandate issue')}. Please use standard Razorpay checkout."
-                else:
-                    chk_res = self.execute_tool("trigger_razorpay_checkout", {}, user_id=user_id)
-                    executed_tools_trace.append({
-                        "name": "trigger_razorpay_checkout",
-                        "args": {},
-                        "output": chk_res
-                    })
-                    if chk_res.get("needs_razorpay_checkout"):
-                        action_data["checkout_payload"] = chk_res
-                        action_data["cart"] = cart_manager.get_cart(user_id)
-                        total_amount = current_cart.get("estimated_total", 0.0)
-                        items_names = ", ".join([f"{item.get('name', 'Product')} (x{item.get('quantity', 1)})" for item in current_cart.get("items", [])])
-                        checkout_msg = (
-                            f"🛒 **Order Prepared!** {items_names}\n\n"
-                            f"**Cart Total:** **₹{total_amount:,.2f}** ({current_cart.get('item_count', 0)} item(s) • 0% Tax)\n\n"
-                            f"Your bag is ready. Complete checkout from your shopping bag to confirm payment."
-                        )
-                        if not final_text or ("added" in final_text and "Razorpay" not in final_text) or "Would you like" in final_text:
-                            final_text = checkout_msg.strip()
-                        elif "Razorpay" not in final_text and "checkout" not in final_text.lower():
-                            final_text += f"\n\n{checkout_msg}"
-            else:
-                if not final_text:
-                    final_text = "Your shopping cart is currently empty! Please select a product from our catalog, and I'll immediately add it and open the Razorpay checkout popup for you."
-
-        current_cart = cart_manager.get_cart(user_id)
-        current_orders = order_manager.get_orders_by_user(user_id)
-
-        final_ans = final_text or "How can I assist you with your shopping today?"
-        memory_manager.add_turn(memory_name, "assistant", final_ans, {"user_id": user_id, "tool_calls_count": len(executed_tools_trace)})
-
-        return {
-            "response": final_ans,
-            "tool_calls": executed_tools_trace,
-            "cart": current_cart,
-            "orders": current_orders,
-            "latest_order": action_data.get("latest_order"),
-            "checkout_payload": action_data.get("checkout_payload"),
-            "action_data": action_data
-        }
-
-    def _execute_fallback_routing(
-        self,
-        prompt: str,
-        user_id: str,
-        action_data: Dict[str, Any]
-    ) -> tuple[str, List[Dict[str, Any]]]:
-        """Deterministic smart fallback router for edge cases or timeouts."""
-        prompt_lower = prompt.lower()
-        tools_run = []
-
-        if any(term in prompt_lower for term in ["track", "my orders", "order history", "shipping status"]):
-            orders = order_manager.get_orders_by_user(user_id)
-            action_data["orders"] = orders
-            tools_run.append({"name": "view_order_history", "args": {}, "output": {"orders": orders}})
-            if not orders:
-                return "You have no orders yet. Add a product to your bag to get started.", tools_run
-            return "Your latest orders:\n\n" + "\n".join(
-                f"- **{order['order_id']}**: {order['status']} · ₹{order['total']:,.2f} · {order.get('tracking_number') or 'Awaiting dispatch'}"
-                for order in orders[:5]), tools_run
-
-        if "add" in prompt_lower and any(term in prompt_lower for term in ["cart", "bag"]):
-            product = _resolve_product_from_text_or_history(prompt, None)
-            if product:
-                result = self.execute_tool("add_to_cart", {"product_name_or_id": product["id"], "quantity": 1}, user_id=user_id)
-                tools_run.append({"name": "add_to_cart", "args": {"product_name_or_id": product["id"]}, "output": result})
-                action_data["cart"] = cart_manager.get_cart(user_id)
-                return result.get("message") or result.get("error", "Unable to add this item."), tools_run
-
-        if any(k in prompt_lower for k in ["explain", "detail", "tell me about", "what is", "specs", "materials", "feature"]):
-            search_res = inventory_manager.search_products(query=prompt)
-            if not search_res:
-                search_res = inventory_manager.get_all_products()[:1]
-            target_p = search_res[0] if search_res else None
-            if target_p:
-                tool_out = self.execute_tool("get_product_details", {"product_name_or_id": target_p["id"]}, user_id=user_id)
-                tools_run.append({"name": "get_product_details", "args": {"product_name_or_id": target_p["id"]}, "output": tool_out})
-                p = tool_out.get("product", target_p)
-                ans = f"📱 **{p['PRODUCT_NAME']}** (₹{p['PRICE']:,.2f} • 0% Tax)\n\n{tool_out.get('description', '')}\n\n**Rating:** {tool_out.get('average_rating', 4.8)}★"
-                return ans, tools_run
-
-        elif any(k in prompt_lower for k in ["cart", "items in cart", "my cart"]):
-            cart_out = self.execute_tool("view_cart", {}, user_id=user_id)
-            tools_run.append({"name": "view_cart", "args": {}, "output": cart_out})
-            action_data["cart"] = cart_out.get("cart")
-            return f"🛒 Your cart contains {cart_out.get('cart', {}).get('item_count', 0)} item(s) with total ₹{cart_out.get('cart', {}).get('estimated_total', 0.0):,.2f}.", tools_run
-
-        # Default catalog search: reduce natural language to catalog filters.
-        # Passing the whole sentence ("show earbuds under 5000") as a literal
-        # query is why the old fallback often returned an empty catalog.
-        category_query = next((word for word in [
-            "earbuds", "earbud", "headphones", "headphone", "speaker",
-            "laptop", "phone", "smartphone", "watch", "keyboard", "mouse",
-            "charger", "backpack"
-        ] if word in prompt_lower), prompt)
-        price_match = re.search(r"(?:under|below|less than|upto|up to)\s*(?:₹|rs\.?|inr)?\s*([\d,]+)", prompt_lower)
-        search_args: Dict[str, Any] = {"query": category_query, "in_stock_only": True}
-        if price_match:
-            search_args["max_price"] = float(price_match.group(1).replace(",", ""))
-        res = self.execute_tool("search_inventory", search_args, user_id=user_id)
-        tools_run.append({"name": "search_inventory", "args": search_args, "output": res})
-        prods = res.get("products", [])
-        if category_query != prompt:
-            category_stem = category_query.rstrip("s")
-            prods = [p for p in prods if category_stem in (p.get("PRODUCT_NAME", "") + " " + p.get("PRODUCT_TYPE", "")).lower()]
-        if prods:
-            lines = [f"- **{p['PRODUCT_NAME']}**: ₹{p['PRICE']:,.2f} ({p.get('STOCK_REMAINING', 0)} in stock)" for p in prods[:4]]
-            return f"Here are the top products matching your search:\n\n" + "\n".join(lines), tools_run
-
-        return "Welcome to NOVA! How can I assist your shopping today?", tools_run
+        from backend.shop_dialogue import run
+        return await run(self, prompt, user_id, AGENT_TOOLS, session_id=session_id)
 
 
 # Global Customer Commerce Agent singleton

@@ -1,3 +1,5 @@
+> Historical notes. For the current Qwen 3 0.6B architecture, storage and verification steps, see [README](../README.md) and the **How it works** view in Nova.
+
 # Nova — verification, 2 November 2026
 
 ## Follow-up: Windows log writes and API documentation

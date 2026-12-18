@@ -4,9 +4,9 @@ import react from 'eslint-plugin-react';
 import hooks from 'eslint-plugin-react-hooks';
 
 export default [
-  { ignores: ['dist/**', 'node_modules/**'] },
+  { ignores: ['dist/**', 'node_modules/**', 'test-results/**', 'playwright-report/**'] },
   {
-    files: ['src/**/*.{js,jsx}', 'api/**/*.js', 'tests/**/*.js', '*.js'],
+    files: ['src/**/*.{js,jsx}', 'api/**/*.js', 'tests/**/*.js', 'scripts/**/*.mjs', 'e2e/**/*.js', '*.js'],
     ...js.configs.recommended,
     languageOptions: {
       ecmaVersion: 'latest',

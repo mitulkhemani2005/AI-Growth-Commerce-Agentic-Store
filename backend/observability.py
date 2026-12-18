@@ -1,3 +1,4 @@
+from backend.async_store import AsyncJSONStore
 from backend.config import DATA_DIR, data_file
 """
 Observability & Telemetry — Metrics, Audit Tracing & Alert Aggregation
@@ -29,26 +30,7 @@ class ObservabilityManager:
         self._load()
 
     def _load(self):
-        with _obs_lock:
-            if os.path.exists(ALERTS_FILE):
-                try:
-                    with open(ALERTS_FILE, "r", encoding="utf-8") as f:
-                        self._alerts = json.load(f)
-                except Exception:
-                    self._alerts = []
-
-    def _save_alerts(self):
-        try:
-            tmp_file = f"{ALERTS_FILE}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(self._alerts[:500], f, indent=2)
-            os.replace(tmp_file, ALERTS_FILE)
-        except Exception:
-            try:
-                with open(ALERTS_FILE, "w", encoding="utf-8") as f:
-                    json.dump(self._alerts[:500], f, indent=2)
-            except Exception:
-                pass
+        self._alerts = AsyncJSONStore(ALERTS_FILE, list).get()
 
     def log_tool_execution(
         self,
@@ -109,10 +91,7 @@ class ObservabilityManager:
             "timestamp_ts": time.time(),
             "acknowledged": False
         }
-        with _obs_lock:
-            self._alerts.insert(0, alert)
-            self._alerts = self._alerts[:500]
-            self._save_alerts()
+        self._alerts = AsyncJSONStore(ALERTS_FILE, list).mutate(lambda rows: [alert, *rows[:499]])
         return alert
 
     def aggregate_alerts(self, timeframe_seconds: float = 3600.0) -> List[Dict[str, Any]]:
@@ -121,6 +100,7 @@ class ObservabilityManager:
         Prevents flooding CEO with raw message spam.
         """
         now_ts = time.time()
+        self._load()
         with _obs_lock:
             recent_alerts = [a for a in self._alerts if (now_ts - a.get("timestamp_ts", 0.0)) <= timeframe_seconds]
 
@@ -151,7 +131,7 @@ class ObservabilityManager:
                     "title": f"⭐ Product Sentiment Risk: {count} low rating incidents",
                     "count": count,
                     "severity": max_severity,
-                    "summary": f"Detected {count} low-rated review alerts. Review Manager investigating defect clusters.",
+                    "summary": f"Detected {count} low-rated review alerts. Review and Feedback investigating defect clusters.",
                     "latest_timestamp": items[0].get("timestamp")
                 })
             elif a_type == "SLA_BREACH_ALERT":

@@ -1,3 +1,5 @@
+from backend import database
+from backend.async_store import AsyncJSONStore
 from backend.config import DATA_DIR, data_file
 """
 Idempotency System — Safe, Non-Duplicate Mutation Engine
@@ -34,32 +36,15 @@ class IdempotencyManager:
         self._load()
 
     def _load(self):
-        with _idempotency_lock:
-            if os.path.exists(self.file_path):
-                try:
-                    with open(self.file_path, "r", encoding="utf-8") as f:
-                        self._records = json.load(f)
-                except Exception:
-                    self._records = {}
-            else:
-                self._records = {}
+        self._records = AsyncJSONStore(self.file_path, dict).get()
 
     def _save(self):
-        try:
-            tmp_file = f"{self.file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(self._records, f, indent=2)
-            os.replace(tmp_file, self.file_path)
-        except Exception:
-            try:
-                with open(self.file_path, "w", encoding="utf-8") as f:
-                    json.dump(self._records, f, indent=2)
-            except Exception:
-                pass
+        AsyncJSONStore(self.file_path, dict).set(self._records)
 
     def check(self, operation_id: str) -> Optional[Dict[str, Any]]:
         """Checks if an operation ID has already been recorded."""
-        with _idempotency_lock:
+        with database.transaction(), _idempotency_lock:
+            self._load()
             return self._records.get(operation_id)
 
     def start_operation(
@@ -74,7 +59,8 @@ class IdempotencyManager:
         Returns:
             (acquired: bool, existing_record: Optional[dict])
         """
-        with _idempotency_lock:
+        with database.transaction(), _idempotency_lock:
+            self._load()
             rec = self._records.get(operation_id)
             if rec:
                 status = rec.get("status")
@@ -113,7 +99,8 @@ class IdempotencyManager:
         metadata: Optional[Dict[str, Any]] = None
     ) -> Dict[str, Any]:
         """Marks operation as SUCCESS and caches the result."""
-        with _idempotency_lock:
+        with database.transaction(), _idempotency_lock:
+            self._load()
             rec = self._records.get(operation_id, {})
             rec["status"] = "SUCCESS"
             rec["completed_at"] = datetime.now(timezone.utc).isoformat()
@@ -132,7 +119,8 @@ class IdempotencyManager:
         allow_retry: bool = True
     ) -> Dict[str, Any]:
         """Marks operation as FAILED."""
-        with _idempotency_lock:
+        with database.transaction(), _idempotency_lock:
+            self._load()
             rec = self._records.get(operation_id, {})
             rec["status"] = "FAILED"
             rec["completed_at"] = datetime.now(timezone.utc).isoformat()
@@ -144,7 +132,8 @@ class IdempotencyManager:
 
     def get_all_records(self, limit: int = 100) -> List[Dict[str, Any]]:
         """Returns recent idempotency records."""
-        with _idempotency_lock:
+        with database.transaction(), _idempotency_lock:
+            self._load()
             sorted_recs = sorted(
                 self._records.values(),
                 key=lambda x: x.get("started_at", ""),
@@ -154,7 +143,8 @@ class IdempotencyManager:
 
     def clear(self):
         """Clears all records (used during test reset)."""
-        with _idempotency_lock:
+        with database.transaction(), _idempotency_lock:
+            self._load()
             self._records.clear()
             self._save()
 

@@ -3,10 +3,11 @@ import { ClipboardList, Truck, RotateCcw, Package } from 'lucide-react';
 import { useStore } from '../../context/StoreContext';
 import { api } from '../../api/client';
 import Modal from '../shared/Modal';
+import OrderPaymentRefs from '../shared/OrderPaymentRefs';
 
 export default function OrdersModal() {
   const {
-    orders,
+    orders, currentUser,
     isOrdersOpen,
     setIsOrdersOpen,
     refreshOrders,
@@ -16,13 +17,13 @@ export default function OrdersModal() {
   } = useStore();
 
   const handleRefund = async (orderId) => {
-    if (!window.confirm(`Issue Razorpay refund for order ${orderId}? This will also restore inventory stock.`)) {
+    if (!window.confirm(`Request a refund for order ${orderId}? Stock will be restored after confirmation.`)) {
       return;
     }
     try {
-      const res = await api.refundOrder(orderId, 'Customer Request (24h Policy)');
+      const res = await api.refundOrder(orderId, 'Customer Request (24h Policy)', currentUser.id);
       if (res.success) {
-        showToast(`Refund processed successfully for ${orderId}!`, 'success');
+        showToast(res.pending ? "Refund submitted. Awaiting confirmation." : `Refund processed successfully for ${orderId}!`, 'success');
         await Promise.all([refreshOrders(), refreshCart(), refreshCatalog()]);
       } else {
         showToast(`Refund failed: ${res.error || 'Policy restriction'}`, 'error');
@@ -55,17 +56,17 @@ export default function OrdersModal() {
           <div>
             <strong style={{ color: 'var(--text-primary)' }}>Nova Orders & Delivery</strong>
             <p style={{ color: '#64784e', fontSize: '0.74rem' }}>
-              Orders are eligible for automated 1-click refund within 24 hours prior to dispatch carrier transit.
+              You can request a refund within 24 hours of purchase, before dispatch.
             </p>
           </div>
           <span style={{ background: 'rgba(59, 130, 246, 0.25)', color: '#64784e', padding: '0.2rem 0.6rem', borderRadius: '4px', fontWeight: 700, fontSize: '0.72rem' }}>
-            INR Official
+            INR
           </span>
         </div>
 
         {/* Orders List */}
         {orders.length === 0 ? (
-          <div style={{ textAlign: 'center', padding: '3.5rem 1rem', color: '#94a3b8' }}>
+          <div style={{ textAlign: 'center', padding: '3.5rem 1rem', color: '#526554' }}>
             <Package size={44} style={{ opacity: 0.35, margin: '0 auto 0.75rem' }} />
             <h4 style={{ color: 'var(--text-primary)', fontSize: '1rem' }}>No orders found</h4>
             <p style={{ fontSize: '0.8rem', marginTop: '4px' }}>Items ordered via Razorpay or AP2 will appear here in real time.</p>
@@ -85,8 +86,8 @@ export default function OrdersModal() {
               <div
                 key={ord.order_id}
                 style={{
-                  background: 'rgba(19, 31, 56, 0.5)',
-                  border: '1px solid rgba(255, 255, 255, 0.08)',
+                  background: '#f6f9f2',
+                  border: '1px solid #dce6d6',
                   borderRadius: '12px',
                   padding: '1.25rem',
                   display: 'flex',
@@ -99,12 +100,12 @@ export default function OrdersModal() {
                     <span style={{ fontFamily: 'monospace', fontWeight: 800, fontSize: '0.95rem', color: 'var(--text-primary)' }}>
                       {ord.order_id}
                     </span>
-                    <div style={{ fontSize: '0.74rem', color: '#94a3b8', marginTop: '2px' }}>
+                    <div style={{ fontSize: '0.74rem', color: '#526554', marginTop: '2px' }}>
                       {dateStr}
                     </div>
                   </div>
 
-                  <div style={{ display: 'flex', alignItems: 'center', gap: '0.6rem' }}>
+                  <div style={{ display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: '0.6rem' }}>
                     <span style={{
                       fontSize: '0.74rem',
                       fontWeight: 700,
@@ -124,7 +125,7 @@ export default function OrdersModal() {
                       fontSize: '0.72rem',
                       fontFamily: 'monospace',
                       background: 'rgba(255, 255, 255, 0.05)',
-                      color: '#94a3b8',
+                      color: '#526554',
                       padding: '0.2rem 0.5rem',
                       borderRadius: '4px'
                     }}>
@@ -132,7 +133,9 @@ export default function OrdersModal() {
                       <span>{tracking}</span>
                     </span>
 
-                    {!isRefunded && (
+                    {ord.refund_status === 'pending' && <span>Refund awaiting confirmation</span>}
+                    {ord.refund_status === 'review' && <span>Refund under review</span>}
+                    {!isRefunded && !['pending', 'review'].includes(ord.refund_status) && !['dispatched','shipped','delivered'].includes(status) && (
                       <button
                         onClick={() => handleRefund(ord.order_id)}
                         className="action-btn"
@@ -156,7 +159,7 @@ export default function OrdersModal() {
                           <div style={{
                             flex: 1,
                             height: '4px',
-                            background: isReached ? '#10b981' : 'rgba(255, 255, 255, 0.1)',
+                            background: isReached ? '#10b981' : '#dbe4d5',
                             borderRadius: '2px',
                             transition: 'all 0.3s'
                           }} />
@@ -173,6 +176,8 @@ export default function OrdersModal() {
                   </div>
                 )}
 
+                <OrderPaymentRefs order={ord} />
+
                 {/* Items */}
                 <div style={{ display: 'flex', flexDirection: 'column', gap: '0.4rem' }}>
                   {(ord.items || []).map((it, idx) => (
@@ -183,9 +188,10 @@ export default function OrdersModal() {
                   ))}
                 </div>
 
-                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid rgba(255, 255, 255, 0.06)', paddingTop: '0.65rem' }}>
-                  <span style={{ fontSize: '0.74rem', color: '#94a3b8' }}>
-                    {ord.payment_details?.is_demo ? 'Nova Demo (no money charged)' : (ord.payment_method || 'Razorpay')} • Ship to: {ord.shipping_address || 'Customer Address'}
+                <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', borderTop: '1px solid #dce6d6', paddingTop: '0.65rem' }}>
+                  <span style={{ fontSize: '0.74rem', color: '#526554' }}>
+                    {ord.is_demo ? 'Nova Demo (no money charged)' : (ord.payment_method || 'Razorpay')}
+                    {ord.ap2_verified && <strong style={{display:'block',color:'#35633b'}}>Approval verified</strong>}
                   </span>
                   <div style={{ fontSize: '1rem', fontWeight: 800, fontFamily: 'monospace', color: 'var(--text-primary)' }}>
                     Total: ₹{Number(ord.total || 0).toFixed(2)}

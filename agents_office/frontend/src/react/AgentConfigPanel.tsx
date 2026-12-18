@@ -1,3 +1,4 @@
+import { officeFetch } from '../shared/officeApi';
 import React, { useEffect, useState } from 'react';
 import { EventBus } from '../shared/events/EventBus';
 
@@ -19,8 +20,6 @@ interface AgentConfig {
   model_name: string;
   temperature: number;
   max_tokens: number;
-  api_base: string;
-  api_key: string;
   // 身份定义
   display_name: string;
   role: string;
@@ -44,9 +43,7 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
   const [config, setConfig] = useState<AgentConfig>({
     model_name: '',
     temperature: 0.7,
-    max_tokens: 2048,
-    api_base: '',
-    api_key: '',
+    max_tokens: 512,
     display_name: agentName,
     role: '',
     system_prompt: '',
@@ -63,7 +60,7 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
 
   // 加载预设模板
   useEffect(() => {
-    fetch('/api/v1/office/agent-templates')
+    officeFetch('/api/v1/office/agent-templates')
       .then((r) => r.json())
       .then((envelope) => {
         setTemplates(envelope?.data?.templates || []);
@@ -73,7 +70,7 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
 
   // 加载可用模型列表
   useEffect(() => {
-    fetch('/api/v1/office/models')
+    officeFetch('/api/v1/office/models')
       .then((r) => r.json())
       .then((envelope) => {
         const items: ModelOption[] = envelope?.data?.models || [];
@@ -85,7 +82,7 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
 
   // 加载当前 Agent 配置
   useEffect(() => {
-    fetch('/api/v1/office/agent-config')
+    officeFetch('/api/v1/office/agent-config')
       .then((r) => r.json())
       .then((envelope) => {
         const configs = envelope?.data?.configs || {};
@@ -95,9 +92,7 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
             ...prev,
             model_name: agentCfg.model_name || '',
             temperature: agentCfg.temperature ?? 0.7,
-            max_tokens: agentCfg.max_tokens ?? 2048,
-            api_base: agentCfg.api_base || '',
-            api_key: agentCfg.api_key || '',
+            max_tokens: Math.min(600, agentCfg.max_tokens ?? 512),
             display_name: agentCfg.display_name || agentName,
             role: agentCfg.role || '',
             system_prompt: agentCfg.system_prompt || '',
@@ -113,7 +108,7 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
     setSaving(true);
     setMessage('');
     try {
-      const res = await fetch(`/api/v1/office/agent-config/${agentSlug}`, {
+      const res = await officeFetch(`/api/v1/office/agent-config/${agentSlug}`, {
         method: 'PUT',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify(config),
@@ -142,7 +137,7 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
     setRefining(true);
     setRefineMsg('');
     try {
-      const res = await fetch(`/api/v1/office/agent-config/${agentSlug}/refine-prompt`, {
+      const res = await officeFetch(`/api/v1/office/agent-config/${agentSlug}/refine-prompt`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -494,7 +489,7 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
                 <div style={{ ...styles.hint, color: selectedModel.available ? '#aa9966' : '#ff6b6b' }}>
                   {selectedModel.available
                     ? `输入 $${selectedModel.input_price_per_1k}/1k | 输出 $${selectedModel.output_price_per_1k}/1k`
-                    : `不可用 — 请在 .env 中配置 ${selectedModel.provider.toUpperCase()} API Key`
+                    : "Local model unavailable"
                   }
                 </div>
               )}
@@ -522,53 +517,17 @@ export const AgentConfigPanel: React.FC<Props> = ({ agentSlug, agentName, agentC
                 最大输出: <span style={{ color: '#ffd700' }}>{config.max_tokens}</span> tokens
               </label>
               <input
-                type="range" min="256" max="8192" step="256"
+                type="range" min="64" max="600" step="8"
                 value={config.max_tokens}
                 onChange={(e) => setConfig((c) => ({ ...c, max_tokens: parseInt(e.target.value) }))}
                 style={styles.slider}
               />
               <div style={styles.rangeLabels}>
-                <span>256</span><span>8192</span>
+                <span>64</span><span>600</span>
               </div>
             </div>
 
-            {/* 自定义代理接入 */}
-            <div style={{ ...styles.section, borderTop: '1px solid #33281a', paddingTop: 12, marginTop: 8 }}>
-              <label style={styles.label}>自定义代理接入 (可选)</label>
-              <div style={styles.hint}>
-                支持 one-api / new-api 等 OpenAI 兼容代理服务。留空则使用系统全局 API Key。
-              </div>
-              <div style={{ marginTop: 8 }}>
-                <label style={{ ...styles.label, fontSize: '12px' }}>代理地址 (Base URL)</label>
-                <input
-                  type="text"
-                  placeholder="例: https://your-proxy.com/v1"
-                  value={config.api_base}
-                  onChange={(e) => setConfig((c) => ({ ...c, api_base: e.target.value }))}
-                  style={styles.input}
-                />
-              </div>
-              <div style={{ marginTop: 8 }}>
-                <label style={{ ...styles.label, fontSize: '12px' }}>API Key (代理密钥)</label>
-                <input
-                  type="password"
-                  placeholder="sk-..."
-                  value={config.api_key}
-                  onChange={(e) => setConfig((c) => ({ ...c, api_key: e.target.value }))}
-                  style={styles.input}
-                />
-              </div>
-              {(config.api_base || config.api_key) && (
-                <div style={{
-                  marginTop: 8, padding: '6px 10px', borderRadius: 4,
-                  background: 'rgba(255, 170, 50, 0.1)', border: '1px solid rgba(255, 170, 50, 0.3)',
-                  fontSize: '11px', color: '#ccaa66', lineHeight: 1.5,
-                }}>
-                  注意：使用第三方代理服务时，请确保该服务可信。API Key 将以加密方式存储，但仍建议使用专用子密钥。
-                  部分代理服务可能不支持所有模型功能（如 Function Calling）。
-                </div>
-              )}
-            </div>
+            <p style={styles.hint}>Local Qwen 3 0.6B · Ollama · Read-only model access</p>
           </>
         )}
 

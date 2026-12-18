@@ -59,7 +59,11 @@ def get_base_host() -> str:
     # Strip /v1 if present for native Ollama API calls
     if url.endswith("/v1"):
         url = url[:-3]
-    return url.rstrip("/")
+    from urllib.parse import urlparse
+    parsed = urlparse(url)
+    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.username:
+        raise RuntimeError("Only a loopback Ollama endpoint is permitted.")
+    return url.rstrip("/").replace("http://localhost", "http://127.0.0.1")
 
 
 def is_ollama_running(host: Optional[str] = None) -> bool:
@@ -210,7 +214,7 @@ def ensure_ollama_ready(preferred_model: Optional[str] = None) -> bool:
             print("=" * 60 + "\n", flush=True)
             return False
 
-    target = preferred_model or os.getenv("OLLAMA_MODEL", "qwen2.5:0.5b")
+    target = preferred_model or os.getenv("OLLAMA_MODEL", "qwen3:0.6b")
     normalized = target if ":" in target else f"{target}:latest"
     if normalized not in get_available_models() or "cloud" in normalized.lower():
         print(f"[Ollama] Configured local model '{normalized}' is not installed. No alternate model will be loaded.", flush=True)

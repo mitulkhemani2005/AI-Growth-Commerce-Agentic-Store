@@ -137,21 +137,27 @@ export function StoreProvider({ children }) {
   // ─── Initial load ─────────────────────────────────────────────────────────────────
   useEffect(() => {
     setIsLoadingCatalog(true);
-    Promise.all([
-      api.getHealth().then(setServiceStatus).catch(() => {}),
-      refreshCatalog(),
-      refreshCart(),
-      refreshOrders(),
-      refreshAP2Status(),
-      refreshPaymentConfig()
-    ]).finally(() => setIsLoadingCatalog(false));
+    async function start() {
+      const status = await api.getHealth().catch(() => null);
+      setServiceStatus(status);
+      const tasks = [refreshCatalog(), refreshPaymentConfig()];
+      if (status?.access_mode === 'server') {
+        const profile = await api.getSession().catch(() => null);
+        const user = profile ? {id: profile.user_id, name: profile.name || profile.user_id, address: profile.shipping_address, email: profile.email, signedIn:true} : {id:'guest', name:'Guest'};
+        activeUserId.current = user.id;
+        setCurrentUser(user);
+        if (profile) tasks.push(refreshCart(user.id), refreshOrders(user.id));
+      } else tasks.push(refreshCart(), refreshOrders(), refreshAP2Status());
+      await Promise.all(tasks);
+    }
+    start().finally(() => setIsLoadingCatalog(false));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   // ─── Background catalog + cart sync (8s, in-flight safe, visibility-aware) ───────
   useEffect(() => {
     const timer = setInterval(async () => {
       // Skip when tab is hidden or poll already in-flight
-      if (document.visibilityState !== 'visible') return;
+      if (document.visibilityState !== 'visible' || location.pathname !== '/') return;
       if (catalogInFlight.current) return;
       catalogInFlight.current = true;
       try {

@@ -7,15 +7,24 @@ const AdminContext = createContext(null);
 const TELEMETRY_INTERVAL_MS = 2000;
 
 export function AdminProvider({ children }) {
-  const [activeTab, setActiveTab] = useState('overview');
+  const [activeTab, changeTab] = useState(() => window.location.hash.slice(1) || 'overview');
+  const setActiveTab = useCallback(tab => { window.location.hash = tab; changeTab(tab); },[]);
+  useEffect(() => {
+    const onChange = () => changeTab(window.location.hash.slice(1) || 'overview');
+    window.addEventListener('hashchange', onChange);
+    return () => window.removeEventListener('hashchange', onChange);
+  }, []);
   const [runtime, setRuntime] = useState(null);
   const [connectionError, setConnectionError] = useState('');
   const [lastSync, setLastSync] = useState(null);
+  const [ownerCatalog, setOwnerCatalog] = useState([]);
+  const [restockPolicy, setRestockPolicy] = useState(null);
   const [overview, setOverview] = useState(null);
   const [agentsStatus, setAgentsStatus] = useState(null);
   const [treasury, setTreasury] = useState(null);
   const [salaries, setSalaries] = useState({});
   const [buyers, setBuyers] = useState([]);
+  const [buyerMode, setBuyerMode] = useState(null);
   const [agentLogs, setAgentLogs] = useState([]);
   const [adminOrders, setAdminOrders] = useState([]);
   const [adminReviews, setAdminReviews] = useState([]);
@@ -58,21 +67,27 @@ export function AdminProvider({ children }) {
     setIsLoading(true);
     try {
       // Run all requests in one parallel batch — no serial waterfall
-      const [ovData, agData, trData, byData, salData, logsData, ordData, revData] = await Promise.all([
-        api.getAdminOverview().catch(() => null),
-        api.getRuntime().catch(() => null),
-        api.getAdminTreasury(25).catch(() => null),
-        api.getAIBuyers().catch(() => null),
-        api.getAgentSalaries().catch(() => ({})),
-        api.getAdminAgentLogs(80).catch(() => null),
-        api.getAdminOrders().catch(() => ({ orders: [] })),
-        api.adminGetReviews().catch(() => ({ reviews: [] }))
+      const failed = [];
+      const fallback = name => () => { failed.push(name); return null; };
+      const [ovData, agData, trData, byData, salData, logsData, ordData, revData, inventoryData] = await Promise.all([
+        api.getAdminOverview().catch(fallback('overview')),
+        api.getRuntime().catch(fallback('runtime')),
+        api.getAdminTreasury(25).catch(fallback('treasury')),
+        api.getAIBuyers().catch(fallback('buyers')),
+        api.getAgentSalaries().catch(fallback('salaries')),
+        api.getAdminAgentLogs(80).catch(fallback('activity')),
+        api.getAdminOrders().catch(fallback('orders')),
+        api.adminGetReviews().catch(fallback('reviews')),
+        api.getOwnerInventory().catch(fallback('inventory'))
       ]);
 
+      setConnectionError(failed.length ? 'Showing last known data for ' + failed.join(', ') : '');
+      if (inventoryData?.products) setOwnerCatalog(inventoryData.products);
+      if (inventoryData?.restock_policy) setRestockPolicy(inventoryData.restock_policy);
       if (ovData) setOverview(ovData);
       if (agData) { setRuntime(agData); setAgentsStatus(agData.fleet); }
       if (trData) setTreasury(trData);
-      if (byData?.buyers) setBuyers(byData.buyers);
+      if (byData?.buyers) { setBuyers(byData.buyers); setBuyerMode(byData.mode); }
       if (salData) setSalaries(salData);
       if (logsData?.logs) setAgentLogs(logsData.logs);
       if (ordData?.orders) setAdminOrders(ordData.orders);
@@ -134,11 +149,12 @@ export function AdminProvider({ children }) {
       runtime, connectionError, lastSync,
       activeTab,
       setActiveTab,
+      ownerCatalog, restockPolicy, setRestockPolicy,
       overview,
       agentsStatus,
       treasury,
       salaries,
-      buyers,
+      buyers, buyerMode,
       agentLogs,
       adminOrders,
       adminReviews,

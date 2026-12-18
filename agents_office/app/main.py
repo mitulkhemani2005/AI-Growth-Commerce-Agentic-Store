@@ -11,6 +11,9 @@ from app.models import ApiEnvelope, make_id
 from app.office.router import router as office_router
 
 app = FastAPI(title="AgentsOffice", version="0.1.0")
+from backend.access import protect, check_config
+check_config()
+app.middleware("http")(protect)
 app.include_router(office_router, prefix="/api/v1/office", tags=["AgentsOffice"])
 
 BASE_DIR = Path(__file__).resolve().parent

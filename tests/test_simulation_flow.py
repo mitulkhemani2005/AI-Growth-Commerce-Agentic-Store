@@ -76,12 +76,9 @@ async def test_live_fleet_flow():
         subject="CEO_INVENTORY_DIRECTIVE",
         payload={"action": "Auto-replenish 0-stock catalog within treasury budget."}
     )
-    # 1. Inventory Manager submits restock requests
-    await inventory_manager_agent.run_autonomous_cycle()
-    # 2. CEO reviews and approves restock requests
-    await ceo_agent.run_autonomous_cycle()
-    # 3. Inventory Manager executes approved restocks with treasury
+    # The Inventory Manager funds the owner's minimum during its first cycle.
     inv_res = await inventory_manager_agent.run_autonomous_cycle()
+    await ceo_agent.run_autonomous_cycle()
     print(f"   Inventory Manager Result: {inv_res.get('details')}")
     assert len(inv_res.get("restocked", [])) > 0, "Inventory Manager must restock items from treasury!"
     

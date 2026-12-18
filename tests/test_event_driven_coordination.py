@@ -52,7 +52,7 @@ def test_agent_task_lifecycle():
         constraints=["Preserve minimum 15% margin"]
     )
     assert task.status == "pending"
-    assert task.assigned_to == "Price Manager Agent"
+    assert task.assigned_to == "Price Manager"
 
     # 2. Query pending tasks
     pending_tasks = task_manager.get_tasks(assigned_to="Price Manager Agent", status="pending")
@@ -82,7 +82,7 @@ def test_message_bus_event_integration():
         priority="high"
     )
     assert msg["subject"] == "REFUND_REQUEST"
-    assert msg["from"] == "Order Management Agent"
+    assert msg["from"] == "Order Manager"
 
     # Peek inbox
     inbox = message_bus.peek_inbox("Finance Manager Agent")

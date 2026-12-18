@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 
 import { useAdmin } from '../../context/AdminContext';
 import { api } from '../../api/client';
+import OrderPaymentRefs from '../shared/OrderPaymentRefs';
 
 export default function OrdersTab() {
   const { adminOrders, loadAllAdminData } = useAdmin();
@@ -62,6 +63,7 @@ export default function OrdersTab() {
                 <th>Order ID & Date</th>
                 <th>Customer</th>
                 <th>Items Purchased</th>
+                <th>Razorpay references</th>
                 <th>Total (₹)</th>
                 <th>Tracking #</th>
                 <th>Status</th>
@@ -71,7 +73,7 @@ export default function OrdersTab() {
             <tbody>
               {filteredOrders.length === 0 ? (
                 <tr>
-                  <td colSpan="7" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>
+                  <td colSpan="8" style={{ textAlign: 'center', padding: '2rem', color: '#94a3b8' }}>
                     No orders matching selected status filter.
                   </td>
                 </tr>
@@ -93,9 +95,17 @@ export default function OrdersTab() {
                         <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{ord.shipping_address || 'Default Address'}</div>
                       </td>
                       <td>
-                        <span style={{ fontSize: '0.78rem', color: 'var(--text-primary)' }}>
-                          {(ord.items || []).length} items
-                        </span>
+                        <ul className="order-line-items">
+                          {(ord.items || []).map((item, index) => (
+                            <li key={item.id || index}>
+                              <strong>{item.quantity ?? 1} ×</strong> {item.PRODUCT_NAME || item.name || item.id}
+                              {item.PRODUCT_SIZE && <small>{item.PRODUCT_SIZE}</small>}
+                            </li>
+                          ))}
+                        </ul>
+                      </td>
+                      <td>
+                        <OrderPaymentRefs order={ord} />
                       </td>
                       <td style={{ fontFamily: 'monospace', fontWeight: 700, color: '#4a7042' }}>
                         ₹{Number(ord.total || 0).toFixed(2)}

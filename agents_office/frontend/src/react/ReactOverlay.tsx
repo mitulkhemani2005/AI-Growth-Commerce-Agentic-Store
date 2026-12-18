@@ -71,10 +71,9 @@ export const ReactOverlay: React.FC = () => {
   const [sceneReady, setSceneReady] = useState(false);
   const [configAgent, setConfigAgent] = useState<AgentClickData | null>(null);
   const [showDatabase, setShowDatabase] = useState(false);
-  const [agentCount, setAgentCount] = useState(7);
+  const [agentCount, setAgentCount] = useState(() => getAgentsCached().length);
 
   useEffect(() => {
-    setAgentCount(getAgentsCached().length);
     loadAgentRegistry().then((entries) => {
       setAgentCount(entries.length);
     });

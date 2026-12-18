@@ -1,3 +1,5 @@
+> Historical notes. For the current Qwen 3 0.6B architecture, storage and verification steps, see [README](README.md) and the **How it works** view in Nova.
+
 > Historical design notes. See [README.md](README.md) for current setup, runtime modes, and implementation limits.
 
 # 🛍️ Nova

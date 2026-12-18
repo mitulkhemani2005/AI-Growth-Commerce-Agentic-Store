@@ -3,12 +3,17 @@ import os
 import re
 import hmac
 import hashlib
+import json
 import uuid
 import secrets
 import math
-from backend.config import PAYMENT_MODE, data_file
+
+import requests
+from backend.config import PAYMENT_MODE, RAZORPAY_TEST, data_file
 from backend.async_store import AsyncJSONStore
 from backend.transactions import serialized
+from backend.database import paise
+from backend.reservations import reserve, active
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional
 
@@ -25,6 +30,14 @@ except ImportError:
 DEFAULT_KEY_ID = os.environ.get("RAZORPAY_KEY_ID", "")
 DEFAULT_KEY_SECRET = os.environ.get("RAZORPAY_KEY_SECRET", "")
 
+class GatewaySession(requests.Session):
+    """Set a bounded connect and read timeout for Razorpay SDK requests."""
+
+    def request(self, method, url, **kwargs):
+        kwargs.setdefault("timeout", (3.0, 8.0))
+        return super().request(method, url, **kwargs)
+
+
 class PaymentManager:
     def __init__(self, key_id: str = DEFAULT_KEY_ID, key_secret: str = DEFAULT_KEY_SECRET):
         self.key_id = key_id
@@ -36,8 +49,10 @@ class PaymentManager:
 
     def _init_client(self):
         self.client = None
+        if RAZORPAY_TEST and not self.key_id.startswith("rzp_test_"):
+            raise RuntimeError("A live key cannot be used in Razorpay test mode.")
         if self.mode == "razorpay" and razorpay and self.key_id and self.key_secret:
-            self.client = razorpay.Client(auth=(self.key_id, self.key_secret))
+            self.client = razorpay.Client(session=GatewaySession(), auth=(self.key_id, self.key_secret))
             self.client.set_app_details({"title": "Nova", "version": "1.0.0"})
 
     def update_credentials(self, key_id: str, key_secret: str):
@@ -50,18 +65,22 @@ class PaymentManager:
         return self.key_id if self.mode == "razorpay" else ""
 
     @serialized
-    def create_order(self, amount_in_usd_or_inr: float, receipt_id: str, currency: str = "INR") -> Dict[str, Any]:
+    def create_order(self, amount_in_usd_or_inr: float, receipt_id: str, currency: str = "INR", *, ap2_transaction=None) -> Dict[str, Any]:
         if not math.isfinite(amount_in_usd_or_inr) or amount_in_usd_or_inr <= 0 or currency != "INR":
             return {"success": False, "error": "A positive INR amount is required."}
-        amount_paise = int(round(amount_in_usd_or_inr * 100))
+        amount_paise = paise(amount_in_usd_or_inr)
         if self.mode == "razorpay":
             if not self.client:
                 return {"success": False, "error": "Configure Razorpay credentials on the server."}
             try:
-                order = self.client.order.create(data={"amount": amount_paise, "currency": currency,
-                                                      "receipt": receipt_id[:40], "payment_capture": 1})
+                data = {"amount": amount_paise, "currency": currency, "receipt": receipt_id[:40], "payment_capture": 1}
+                if ap2_transaction:
+                    data["notes"] = {"ap2_transaction_id": ap2_transaction}
+                order = self.client.order.create(data=data)
             except Exception:
                 return {"success": False, "error": "Razorpay order creation failed. Please retry."}
+            if order.get("receipt", data["receipt"]) != data["receipt"]:
+                return {"success": False, "error": "Razorpay returned a different merchant receipt."}
             result = {"success": True, "razorpay_order_id": order["id"], "amount": order["amount"],
                       "currency": currency, "key_id": self.key_id, "is_live_sdk": True, "is_sandbox": False}
         else:
@@ -73,14 +92,37 @@ class PaymentManager:
         self._intents.set(intents)
         return result
 
+    def _checkout_approval(self, ref, intent):
+        # Merchant-side record of affirmative consent for this quote only.
+        fields = ["nova.checkout.v1", ref, intent["user_id"], intent["cart_digest"],
+                  intent["shipping_address"], intent["amount"], intent["currency"], intent["expires_at"]]
+        if intent.get("transaction_id"):
+            fields.extend([intent["transaction_id"], intent["created_at"]])
+        if intent.get("merchant_order_id"):
+            fields.append(intent["merchant_order_id"])
+        payload = json.dumps(fields, separators=(",", ":")).encode()
+        return hmac.new(self.key_secret.encode(), payload, hashlib.sha256).hexdigest()
+
     @serialized
-    def bind_checkout(self, order_data, user_id, cart):
+    def bind_checkout(self, order_data, user_id, cart, shipping_address="", *, ap2=False, mandates=None):
         if not order_data.get("success"):
             return
         intents = self._intents.get()
         intent = intents[order_data["razorpay_order_id"]]
-        intent.update(user_id=user_id, cart_digest=self.generate_acp_cart_token(cart)["cart_digest"])
+        hold = reserve(order_data["razorpay_order_id"], user_id, cart)
+        if not hold["success"]:
+            return hold
+        intent.update(user_id=user_id, quote=cart, shipping_address=shipping_address, expires_at=hold["expires_at"],
+                      cart_digest=self.generate_acp_cart_token(cart)["cart_digest"], ap2=ap2)
+        if order_data.get("merchant_order_id"):
+            intent["merchant_order_id"] = order_data["merchant_order_id"]
+        if mandates:
+            from backend.ap2_checkout import digest
+            intent.update(mandates=mandates, transaction_id=digest(mandates["checkout_jwt"]))
+        if ap2:
+            intent["approval"] = self._checkout_approval(order_data["razorpay_order_id"],intent)
         self._intents.set(intents)
+        return hold
 
     def verify_payment_signature(self, razorpay_order_id: str, razorpay_payment_id: str,
                                  razorpay_signature: str) -> bool:
@@ -93,21 +135,33 @@ class PaymentManager:
             return False
         message = f"{razorpay_order_id}|{razorpay_payment_id}".encode()
         expected = hmac.new(self.key_secret.encode(), message, hashlib.sha256).hexdigest()
-        return hmac.compare_digest(expected, razorpay_signature)
+        return hmac.compare_digest(expected.encode(), razorpay_signature.encode())
 
-    def validate_checkout(self, user_id, order_id, payment_id, signature, cart):
+    def validate_checkout(self, user_id, order_id, payment_id, signature, cart, *, provider_event=False):
         intent = self._intents.get().get(order_id)
         if not intent or intent.get("user_id") != user_id:
             return {"success": False, "error": "Payment order does not belong to this customer."}
-        if not self.verify_payment_signature(order_id, payment_id, signature):
+        if not provider_event and not self.verify_payment_signature(order_id, payment_id, signature):
             return {"success": False, "error": "Invalid payment signature."}
         if intent.get("result"):
             if intent.get("payment_id") != payment_id:
                 return {"success": False, "error": "Payment order has already been used."}
             return {"success": True, "result": intent["result"]}
-        if datetime.now(timezone.utc).timestamp() - intent["created_at"] > 1800:
+        if order_id not in active() or datetime.now(timezone.utc).timestamp() - intent["created_at"] > 900:
             return {"success": False, "error": "Checkout expired. Please start checkout again."}
-        if intent.get("cart_digest") != self.generate_acp_cart_token(cart)["cart_digest"]:
+        if intent.get("ap2"):
+            valid = (0 < intent["amount"] <= 2500000 and intent["currency"] == "INR"
+                     and self.generate_acp_cart_token(intent["quote"])["cart_digest"] == intent["cart_digest"]
+                     and hmac.compare_digest(intent.get("approval",""), self._checkout_approval(order_id,intent)))
+            if not intent.get("is_sandbox"):
+                from backend.ap2_checkout import verify
+                valid = valid and bool(intent.get("transaction_id")) and intent["transaction_id"] == verify(
+                    self.key_secret, user_id, intent["quote"], intent["shipping_address"],
+                    intent.get("mandates"), accepted_at=intent["created_at"])
+            if not valid:
+                return {"success":False, "error":"Invalid checkout approval. Review the bag again."}
+        changed = intent.get("cart_digest") != self.generate_acp_cart_token(cart)["cart_digest"]
+        if intent.get("is_sandbox") and changed:
             return {"success": False, "error": "Your cart or prices changed. Please start checkout again."}
         if not intent.get("is_sandbox"):
             try:
@@ -117,7 +171,7 @@ class PaymentManager:
                     return {"success": False, "error": "Payment has not been captured for this order amount."}
             except Exception:
                 return {"success": False, "error": "Unable to confirm payment with Razorpay. Please retry."}
-        return {"success": True}
+        return {"success": True, "approval": intent.get("approval"), "transaction_id": intent.get("transaction_id"), "merchant_order_id": intent.get("merchant_order_id"), "quote": intent.get("quote"), "shipping_address": intent.get("shipping_address"), "clear_current": not changed}
 
     def complete_checkout(self, order_id, payment_id, result):
         intents = self._intents.get()
@@ -265,7 +319,9 @@ class PaymentManager:
         if not rzp_order.get("success"):
             return {"success": False, "error": f"Failed to create Razorpay Order: {rzp_order.get('error', 'Unknown error')}"}
 
-        self.bind_checkout(rzp_order, user_id, cart)
+        hold = self.bind_checkout(rzp_order, user_id, cart)
+        if not hold.get("success"):
+            return hold
         user = cart_manager.get_user(user_id)
         user_name = user.get("name", "Valued Customer") if user else "Valued Customer"
 
@@ -342,7 +398,7 @@ class PaymentManager:
         refund_amount = amount if amount is not None else order.get("total", 0.0)
         if not math.isfinite(refund_amount) or refund_amount <= 0 or refund_amount != order.get("total", 0.0):
             return {"success": False, "error": "Only a full positive order refund is supported."}
-        amount_paise = int(round(refund_amount * 100))
+        amount_paise = paise(refund_amount)
 
         payment_info = order.get("payment_details", {})
         payment_id = payment_info.get("razorpay_payment_id")
@@ -351,6 +407,10 @@ class PaymentManager:
         refund_res_data = None
         # Attempt refund via Razorpay API if live SDK and valid payment ID
         if self.mode == "razorpay" and self.client and payment_id:
+            from backend.settlement import refunds
+            previous = refunds.get().get(payment_id)
+            if previous and previous["status"] != "failed":
+                return {"success": False, "error": "A refund already exists for this payment."}
             try:
                 refund_res = self.client.payment.refund(payment_id, {
                     "amount": amount_paise,
@@ -359,6 +419,18 @@ class PaymentManager:
                         "reason": reason
                     }
                 })
+                if not refund_res.get("id") or refund_res.get("amount") != amount_paise:
+                    raise ValueError("Unconfirmed refund")
+                state = refund_res.get("status", "pending")
+                refunds.mutate(lambda rows: {**rows, payment_id: {"order_id": order_id, "id": refund_res["id"],
+                                                                 "amount": amount_paise, "status": state}})
+                if state == "pending":
+                    orders = order_manager._read_orders()
+                    next(row for row in orders if row["order_id"] == order_id)["refund_status"] = "pending"
+                    order_manager._write_orders(orders)
+                if state != "processed":
+                    return {"success": state == "pending", "pending": state == "pending", "refund_status": state,
+                            "error": None if state == "pending" else "Refund could not be confirmed."}
                 refund_res_data = {
                     "refund_id": refund_res.get("id"),
                     "amount": refund_res.get("amount", amount_paise) / 100.0,
@@ -369,8 +441,15 @@ class PaymentManager:
                     "reason": reason,
                     "created_at": order.get("created_at")
                 }
-            except Exception as e:
-                return {"success": False, "error": "Gateway refund failed; order was not changed."}
+            except Exception:
+                # A network timeout is ambiguous. Do not issue another refund automatically.
+                refunds.mutate(lambda rows: {**rows, payment_id: {"order_id": order_id, "id": None,
+                                                                 "amount": amount_paise, "status": "review"}})
+                orders = order_manager._read_orders()
+                next(row for row in orders if row["order_id"] == order_id)["refund_status"] = "review"
+                order_manager._write_orders(orders)
+                return {"success": True, "pending": True, "refund_status": "review",
+                        "message": "Gateway confirmation unavailable. Owner review required."}
 
         if not refund_res_data and self.mode != "demo":
             return {"success": False, "error": "A captured gateway payment is required for refunds."}
@@ -402,15 +481,15 @@ class PaymentManager:
                 order_id=order_id,
                 reason=reason
             )
-        except Exception as e:
-            print(f"Treasury refund record note: {e}")
+        except Exception:
+            raise
 
         # Emit refund event and notify fleet (Finance Manager -> Order Manager & Inventory Manager)
         try:
             from backend.events import emit_store_event, EventType
             emit_store_event(
                 event_type=EventType.REFUND_COMPLETED,
-                source_agent="Finance Manager Agent",
+                source_agent="Finance Manager",
                 payload={
                     "order_id": order_id,
                     "amount": refund_amount,
@@ -525,14 +604,7 @@ class PaymentManager:
         customer_email: Optional[str] = None,
         customer_phone: Optional[str] = None
     ) -> Dict[str, Any]:
-        """
-        Executes a complete machine-to-machine Agentic Payment through Razorpay Gateway:
-        1. Validates / creates AP2 spending mandate.
-        2. Generates ACP Cart Token & digest.
-        3. Creates official Razorpay Order (generating real order_... ID).
-        4. Captures real Razorpay Payment ID (pay_...) with valid HMAC-SHA256 signature on Razorpay rail.
-        5. Returns complete cryptographic AP2 proof for auditability and treasury settlement.
-        """
+        """Legacy shopper simulation. Gateway payments require a customer-approved checkout."""
         from backend.cart_manager import cart_manager
 
         # 1. Obtain or generate verified AP2 mandate
@@ -690,7 +762,7 @@ class PaymentManager:
             from backend.events import emit_store_event, EventType
             emit_store_event(
                 event_type=EventType.PAYMENT_RECEIVED,
-                source_agent="Finance Manager Agent",
+                source_agent="Finance Manager",
                 payload={
                     "order_id": order_res.get("order_id"),
                     "payment_id": ap2_res.get("razorpay_payment_id"),

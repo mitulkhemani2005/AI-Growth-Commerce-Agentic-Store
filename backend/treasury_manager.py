@@ -158,7 +158,7 @@ class TreasuryManager:
         product_name: str,
         quantity: int,
         base_price: float,
-        actor: str = "CEO Agent"
+        actor: str = "CEO"
     ) -> Dict[str, Any]:
         """
         Deducts wholesale inventory acquisition cost from CEO Bank Balance at BASE_PRICE.
@@ -264,7 +264,7 @@ class TreasuryManager:
         amount: float,
         order_id: str,
         reason: str = "Customer Return / Refund",
-        actor: str = "Finance Manager Agent"
+        actor: str = "Finance Manager"
     ) -> Dict[str, Any]:
         """
         Deducts processed refund from CEO Bank Balance when return/cancellation is approved.
@@ -308,7 +308,7 @@ class TreasuryManager:
         agent_name: str,
         amount: float,
         period_info: str = "Payroll Cycle",
-        actor: str = "CEO Agent"
+        actor: str = "CEO"
     ) -> Dict[str, Any]:
         """
         Deducts negotiated agent salary payment from CEO Bank Balance.

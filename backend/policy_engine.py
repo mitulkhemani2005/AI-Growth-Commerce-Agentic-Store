@@ -18,6 +18,7 @@ Enforces:
 """
 
 import os
+from backend.agent_directory import agent_name
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional, Set
@@ -62,7 +63,7 @@ ALLOWED_ROLE_ACTIONS: Dict[str, Set[str]] = {
     "Store Owner": {
         "*"  # Unrestricted
     },
-    "CEO Agent": {
+    "CEO": {
         "delegate_task", "query_agent", "get_fleet_status", "get_agent_activity",
         "set_business_objective", "run_strategy_review", "get_business_forecast",
         "get_sales_forecast", "get_cashflow_forecast", "get_unit_economics",
@@ -77,20 +78,20 @@ ALLOWED_ROLE_ACTIONS: Dict[str, Set[str]] = {
     "Admin Chat Agent": {
         "run_prompt", "forward_to_ceo", "owner_command_gateway"
     },
-    "Price Manager Agent": {
+    "Price Manager": {
         "estimate_optimal_price", "forecast_demand", "calculate_price_elasticity",
         "calculate_product_margin", "detect_price_anomaly", "create_promotion",
         "run_price_experiment", "get_competitor_price_signal", "set_approved_price",
         "batch_adjustment", "handle_message_or_query", "run_autonomous_cycle"
     },
-    "Inventory Manager Agent": {
+    "Inventory Manager": {
         "calculate_reorder_point", "forecast_inventory_demand", "calculate_safety_stock",
         "estimate_stockout_risk", "estimate_overstock_risk", "identify_dead_inventory",
         "get_supplier_options", "create_purchase_request", "reconcile_inventory",
         "transfer_inventory", "acquire_wholesale_stock", "handle_message_or_query",
         "run_autonomous_cycle"
     },
-    "Order Management Agent": {
+    "Order Manager": {
         "advance_order", "validate_order_transition", "get_order_timeline",
         "predict_sla_breach", "calculate_delivery_risk", "detect_stuck_order",
         "resolve_order_exception", "notify_customer", "estimate_new_delivery_date",
@@ -102,14 +103,14 @@ ALLOWED_ROLE_ACTIONS: Dict[str, Set[str]] = {
         "handle_failed_delivery", "reschedule_delivery", "optimize_shipping_cost",
         "assign_tracking_number", "handle_message_or_query", "run_autonomous_cycle"
     },
-    "Finance Manager Agent": {
+    "Finance Manager": {
         "process_refund", "verify_payment", "reconcile_payments",
         "calculate_cashflow", "calculate_unit_economics", "calculate_profitability_by_product",
         "detect_payment_anomaly", "detect_fraud_risk", "get_refund_status",
         "get_chargeback_status", "generate_invoice", "pay_agent_salaries",
         "deposit_sales", "deduct_refund", "handle_message_or_query", "run_autonomous_cycle"
     },
-    "Review and Feedback Manager": {
+    "Review and Feedback": {
         "cluster_review_issues", "detect_fake_review_patterns", "detect_recurring_product_failures",
         "calculate_sentiment_trend", "identify_feature_requests", "identify_return_reasons",
         "create_product_quality_alert", "generate_customer_response", "calculate_review_impact_on_sales",
@@ -165,6 +166,8 @@ class PolicyEngine:
                 risk_level="critical"
             )
 
+        actor = agent_name(actor)
+
         # Store Owner has universal authority
         if actor in ["Store Owner", "Omnipotent Admin", "System"]:
             return PolicyResult(
@@ -202,7 +205,7 @@ class PolicyEngine:
             allowed=False,
             reason=f"Action '{action}' is not permitted for role '{matched_role}'.",
             policy="RBAC_ACCESS_DENIED_POLICY",
-            required_approval="Store Owner" if "salary" in action or "override" in action else "CEO Agent",
+            required_approval="Store Owner" if "salary" in action or "override" in action else "CEO",
             risk_level="high",
             constraints=[f"Actor '{matched_role}' cannot perform '{action}'"]
         )
@@ -213,7 +216,7 @@ class PolicyEngine:
         current_price: float,
         proposed_price: float,
         base_price: float,
-        actor: str = "Price Manager Agent"
+        actor: str = "Price Manager"
     ) -> PolicyResult:
         """
         Validates price adjustments against:
@@ -274,7 +277,7 @@ class PolicyEngine:
     @staticmethod
     def validate_refund_eligibility(
         order: Dict[str, Any],
-        actor: str = "Finance Manager Agent",
+        actor: str = "Finance Manager",
         force_override: bool = False
     ) -> PolicyResult:
         """
@@ -358,7 +361,7 @@ class PolicyEngine:
     def validate_order_state_transition(
         current_status: str,
         target_status: str,
-        actor: str = "Order Management Agent"
+        actor: str = "Order Manager"
     ) -> PolicyResult:
         """
         Validates that order state transitions follow the strict monotonic order graph:
@@ -424,7 +427,7 @@ class PolicyEngine:
         cost: float,
         bank_balance: float,
         reserve: float = MIN_TREASURY_RESERVE,
-        actor: str = "Inventory Manager Agent"
+        actor: str = "Inventory Manager"
     ) -> PolicyResult:
         """
         Ensures treasury maintains minimum reserve balance during wholesale acquisition.
@@ -459,7 +462,7 @@ class PolicyEngine:
     def validate_salary_modification(
         agent_name: str,
         proposed_salary: float,
-        actor: str = "CEO Agent"
+        actor: str = "CEO"
     ) -> PolicyResult:
         """
         Validates salary adjustments:
@@ -471,7 +474,7 @@ class PolicyEngine:
         if is_ceo and actor != "Store Owner":
             return PolicyResult(
                 allowed=False,
-                reason="CEO Agent salary is exclusively determined by the Store Owner. CEO cannot negotiate or set its own salary.",
+                reason="CEO salary is exclusively determined by the Store Owner. CEO cannot negotiate or set its own salary.",
                 policy="CEO_SALARY_OWNER_EXCLUSIVE_POLICY",
                 required_approval="Store Owner",
                 risk_level="high",

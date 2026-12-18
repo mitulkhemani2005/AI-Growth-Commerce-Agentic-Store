@@ -1,9 +1,12 @@
+from backend import database
+from backend.async_store import AsyncJSONStore
+from backend.agent_directory import agent_name as canonical_agent_name
 from backend.config import DATA_DIR, data_file
 """
 Agent Task Management — Shared Structured Delegation & Task Lifecycle
 ======================================================================
 Provides structured task creation, claiming, completion, and failure handling.
-Enables CEO Agent and Store Owner to delegate complex, asynchronous objectives
+Enables CEO and Store Owner to delegate complex, asynchronous objectives
 to specialist agents without relying on unstructured text commands.
 """
 
@@ -60,28 +63,10 @@ class TaskManager:
         self._load()
 
     def _load(self):
-        with _task_lock:
-            if os.path.exists(self.file_path):
-                try:
-                    with open(self.file_path, "r", encoding="utf-8") as f:
-                        self._tasks = json.load(f)
-                except Exception:
-                    self._tasks = {}
-            else:
-                self._tasks = {}
+        self._tasks = AsyncJSONStore(self.file_path, dict).get()
 
     def _save(self):
-        try:
-            tmp_file = f"{self.file_path}.{os.getpid()}.{threading.get_ident()}.tmp"
-            with open(tmp_file, "w", encoding="utf-8") as f:
-                json.dump(self._tasks, f, indent=2)
-            os.replace(tmp_file, self.file_path)
-        except Exception:
-            try:
-                with open(self.file_path, "w", encoding="utf-8") as f:
-                    json.dump(self._tasks, f, indent=2)
-            except Exception:
-                pass
+        AsyncJSONStore(self.file_path, dict).set(self._tasks)
 
     def create_task(
         self,
@@ -95,6 +80,8 @@ class TaskManager:
         metadata: Optional[Dict[str, Any]] = None
     ) -> AgentTask:
         """Creates and persists a new agent task."""
+        created_by = canonical_agent_name(created_by)
+        assigned_to = canonical_agent_name(assigned_to)
         t_id = f"task_{uuid.uuid4().hex[:8]}"
         task = AgentTask(
             task_id=t_id,
@@ -107,7 +94,8 @@ class TaskManager:
             correlation_id=correlation_id or f"corr_{uuid.uuid4().hex[:8]}",
             metadata=metadata or {}
         )
-        with _task_lock:
+        with database.transaction(), _task_lock:
+            self._load()
             self._tasks[t_id] = task.to_dict()
             self._save()
 
@@ -131,9 +119,11 @@ class TaskManager:
 
     def claim_task(self, task_id: str, agent_name: str) -> Optional[AgentTask]:
         """Claims a pending task."""
-        with _task_lock:
+        with database.transaction(), _task_lock:
+            self._load()
             t_data = self._tasks.get(task_id)
-            if not t_data or t_data.get("status") != "pending":
+            if (not t_data or t_data.get("status") != "pending"
+                    or canonical_agent_name(agent_name) != t_data.get("assigned_to")):
                 return None
             t_data["status"] = "running"
             t_data["claimed_at"] = datetime.now(timezone.utc).isoformat()
@@ -143,7 +133,8 @@ class TaskManager:
 
     def complete_task(self, task_id: str, result: Any, metadata: Optional[Dict[str, Any]] = None) -> Optional[AgentTask]:
         """Marks a task as completed with result."""
-        with _task_lock:
+        with database.transaction(), _task_lock:
+            self._load()
             t_data = self._tasks.get(task_id)
             if not t_data:
                 return None
@@ -176,7 +167,8 @@ class TaskManager:
 
     def fail_task(self, task_id: str, error: str) -> Optional[AgentTask]:
         """Marks a task as failed."""
-        with _task_lock:
+        with database.transaction(), _task_lock:
+            self._load()
             t_data = self._tasks.get(task_id)
             if not t_data:
                 return None
@@ -213,7 +205,8 @@ class TaskManager:
         """
         recovered: List[str] = []
         now = datetime.now(timezone.utc)
-        with _task_lock:
+        with database.transaction(), _task_lock:
+            self._load()
             for task_id, task in self._tasks.items():
                 if task.get("status") != "running" or not task.get("claimed_at"):
                     continue
@@ -235,7 +228,8 @@ class TaskManager:
         return recovered
 
     def get_task(self, task_id: str) -> Optional[AgentTask]:
-        with _task_lock:
+        with database.transaction(), _task_lock:
+            self._load()
             t_data = self._tasks.get(task_id)
             return AgentTask.from_dict(t_data) if t_data else None
 
@@ -245,9 +239,11 @@ class TaskManager:
         status: Optional[str] = None,
         limit: int = 50
     ) -> List[Dict[str, Any]]:
-        with _task_lock:
+        with database.transaction(), _task_lock:
+            self._load()
             all_t = list(self._tasks.values())
             if assigned_to:
+                assigned_to = canonical_agent_name(assigned_to)
                 all_t = [t for t in all_t if assigned_to.lower() in t.get("assigned_to", "").lower()]
             if status:
                 all_t = [t for t in all_t if t.get("status") == status]
@@ -255,7 +251,8 @@ class TaskManager:
             return sorted_t[:limit]
 
     def clear(self):
-        with _task_lock:
+        with database.transaction(), _task_lock:
+            self._load()
             self._tasks.clear()
             self._save()
 

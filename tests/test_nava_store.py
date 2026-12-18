@@ -26,7 +26,9 @@ def test_agent_readable_catalog():
     p0 = data["products"][0]
     assert "@context" in p0
     assert "offers" in p0
-    assert "priceFloor" in p0["offers"]
+    assert "priceFloor" not in p0["offers"]
+    assert "BASE_PRICE" not in client.get("/api/inventory").text
+    assert "BASE_PRICE" in client.get("/api/admin/inventory").text
     assert "policies" in p0
     assert p0["policies"]["refund_window_hours"] == 24
 

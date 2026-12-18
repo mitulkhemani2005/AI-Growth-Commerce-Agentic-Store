@@ -14,7 +14,7 @@ REVIEWS_FILE = data_file("reviews.json")
 _lock = threading.RLock()
 
 OLLAMA_BASE_URL = os.environ.get("OLLAMA_BASE_URL", "http://localhost:11434/v1")
-DEFAULT_MODEL = os.environ.get("REVIEW_MANAGER_MODEL", os.environ.get("OLLAMA_MODEL", "qwen2.5:0.5b"))
+DEFAULT_MODEL = os.environ.get("OLLAMA_MODEL", "qwen3:0.6b")
 
 class ReviewManager:
     def __init__(self, file_path: str = REVIEWS_FILE, base_url: str = OLLAMA_BASE_URL, api_key: str = "ollama", model: str = DEFAULT_MODEL):
@@ -121,7 +121,7 @@ class ReviewManager:
             from backend.events import emit_store_event, EventType
             emit_store_event(
                 event_type=EventType.REVIEW_SUBMITTED,
-                source_agent="Review and Feedback Manager",
+                source_agent="Review and Feedback",
                 payload={
                     "product_id": product_id,
                     "product_name": p_name,
@@ -177,7 +177,7 @@ class ReviewManager:
             from backend.events import emit_store_event, EventType
             emit_store_event(
                 event_type=EventType.REVIEW_SUBMITTED,
-                source_agent="Review and Feedback Manager",
+                source_agent="Review and Feedback",
                 payload={
                     "product_id": product_id,
                     "product_name": p_name,

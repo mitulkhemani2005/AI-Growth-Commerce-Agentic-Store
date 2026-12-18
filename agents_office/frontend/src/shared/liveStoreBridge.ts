@@ -1,3 +1,4 @@
+import { officeFetch } from './officeApi';
 import { EventBus } from './events/EventBus';
 
 export interface AgentLog {
@@ -18,7 +19,7 @@ export interface AgentMessage {
   to_agent?: string;
   subject: string;
   event_type?: string;
-  payload?: any;
+  payload?: Record<string, unknown> | string;
   priority?: string;
   timestamp: string;
 }
@@ -36,7 +37,7 @@ export interface ResolvedAgent {
 export const AGENT_REGISTRY_MAP: Record<string, ResolvedAgent> = {
   'ceo': {
     slug: 'ceo',
-    name: 'CEO Agent',
+    name: 'CEO',
     phaserId: 'agt_ceo',
     room: 'manager',
     emoji: '👑',
@@ -90,7 +91,7 @@ export const AGENT_REGISTRY_MAP: Record<string, ResolvedAgent> = {
   },
   'review_manager': {
     slug: 'review_manager',
-    name: 'Review Manager',
+    name: 'Review and Feedback',
     phaserId: 'agt_review',
     room: 'meeting',
     emoji: '⭐',
@@ -122,7 +123,7 @@ export function resolveAgent(nameOrSlug?: string): ResolvedAgent | null {
   return null;
 }
 
-function formatPayloadSummary(payload: any): string {
+function formatPayloadSummary(payload: Record<string, unknown> | string | undefined): string {
   if (!payload) return '';
   if (typeof payload === 'string') return payload;
 
@@ -133,7 +134,7 @@ function formatPayloadSummary(payload: any): string {
     return `${payload.reason}`;
   }
   if (payload.adjustments && Array.isArray(payload.adjustments)) {
-    const list = payload.adjustments.slice(0, 3).map((a: any) => `${a.product_id || a.name || 'Item'}: ₹${a.new_price || a.price || ''}`).join(', ');
+    const list = payload.adjustments.slice(0, 3).map((a: Record<string, unknown>) => `${a.product_id || a.name || 'Item'}: ₹${a.new_price || a.price || ''}`).join(', ');
     return `Updated pricing: ${list}`;
   }
   if (payload.status_breakdown) {
@@ -155,31 +156,12 @@ function formatPayloadSummary(payload: any): string {
   }
 }
 
-function generateCorporateReply(fromSlug: string, _toSlug: string, subject: string): string {
-  const s = subject.toUpperCase();
-  if (s.includes('PRICE') || s.includes('MARGIN')) {
-    return 'Margin confirmed. Price strategy approved for store catalog.';
-  }
-  if (s.includes('RESTOCK') || s.includes('INVENTORY') || s.includes('STOCK')) {
-    return 'Purchase order authorized. Warehouse dock notified for intake.';
-  }
-  if (s.includes('ORDER') || s.includes('DELIVERY') || s.includes('STATUS')) {
-    return 'Order manifest verified. Tracking status updated in customer portal.';
-  }
-  if (s.includes('REFUND') || s.includes('FINANCE') || s.includes('TREASURY')) {
-    return 'Treasury disbursement authorized under corporate SLA policy.';
-  }
-  if (s.includes('REVIEW') || s.includes('SENTIMENT') || s.includes('FEEDBACK')) {
-    return 'Sentiment metrics acknowledged. Recommendations incorporated into roadmap.';
-  }
-  if (fromSlug === 'ceo') {
-    return 'Directive acknowledged, Mr. CEO. Immediate execution underway.';
-  }
-  return 'Corporate communication acknowledged. Operational logs synchronized.';
+function generateCorporateReply(_from: string, _to: string, subject: string): string {
+  return 'Activity received · ' + subject.replace(/_/g, ' ');
 }
 
 class LiveStoreBridge {
-  private timer: any = null;
+  private timer: ReturnType<typeof setInterval> | null = null;
   private seenLogIds = new Set<string>();
   private seenMsgIds = new Set<string>();
   private isInitialized = false;
@@ -208,7 +190,7 @@ class LiveStoreBridge {
 
   private async fetchLogs() {
     try {
-      const res = await fetch('/api/admin/agent-logs?limit=15');
+      const res = await officeFetch('/api/admin/agent-logs?limit=15');
       if (!res.ok) return;
       const data = await res.json();
       const logs: AgentLog[] = data.logs || [];
@@ -230,7 +212,7 @@ class LiveStoreBridge {
 
   private async fetchMessages() {
     try {
-      const res = await fetch('/api/admin/agent-messages?limit=15');
+      const res = await officeFetch('/api/admin/agent-messages?limit=15');
       if (!res.ok) return;
       const data = await res.json();
       const messages: AgentMessage[] = data.messages || [];

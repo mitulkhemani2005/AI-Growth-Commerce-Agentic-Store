@@ -142,7 +142,9 @@ def test_dispatcher_select_carrier_and_create_label():
 def test_finance_manager_reconcile_payments():
     res = finance_manager_agent.reconcile_payments()
     assert res.get("success") is True
-    assert res.get("reconciliation_status") == "MATCHED"
+    assert res["reconciliation_status"] == ("REVIEW" if res["mismatches"] else "LOCAL_MATCH")
+    from backend.treasury_manager import treasury_manager
+    assert bool(res["mismatches"]) == (round(res["orders_active_revenue"], 2) != round(res["treasury_sales_revenue"] - treasury_manager.get_summary()["total_refunds_deducted"], 2))
 
 
 # 7. Review & Feedback Agent Tools

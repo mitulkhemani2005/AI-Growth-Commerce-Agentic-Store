@@ -54,7 +54,7 @@ def test_cpu_residency_prevents_an_inference_request(monkeypatch):
     monkeypatch.setattr(llm_runtime, "configured_model", lambda: "test:local")
     monkeypatch.setattr(llm_runtime, "model_is_fully_gpu_resident", lambda model: False)
     monkeypatch.setattr(llm_runtime, "ensure_ollama_ready", lambda model: False)
-    monkeypatch.setattr(llm_runtime, "OpenAI", lambda **kw: pytest.fail("CPU model must not receive inference"))
+    monkeypatch.setattr(llm_runtime.httpx, "Client", lambda **kw: pytest.fail("CPU model must not receive inference"))
     with pytest.raises(RuntimeError, match="CPU/RAM inference is blocked"):
         llm_runtime.complete_chat(model="test:local", messages=[])
 

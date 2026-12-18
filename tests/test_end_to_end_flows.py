@@ -106,12 +106,12 @@ async def test_end_to_end_restock_and_ceo_approval_flow():
     products = inventory_manager.get_all_products()
     target_p = products[0]
     pid = target_p["id"]
-    base_p = float(target_p.get("BASE_PRICE") or 1000.0)
+    inventory_manager.update_stock(pid, 2)
 
     # 1. Inventory Manager creates restock request
-    inventory_manager_agent.pending_restock_requests.clear()
     req_res = await inventory_manager_agent.create_purchase_request(pid, quantity=10, reason="Safety stock low")
     assert req_res.get("success") is True
+    assert req_res["requested_quantity"] == 8
 
     # 2. CEO Agent approves request
     appr_res = await ceo_agent._execute_ceo_tool("approve_restock_request", {"product_identifier": pid, "quantity": 10, "approved": True})
@@ -119,12 +119,11 @@ async def test_end_to_end_restock_and_ceo_approval_flow():
     assert appr_res.get("approved") is True
 
     # 3. Inventory Manager autonomous cycle acquires wholesale stock
-    cur_stock = int(inventory_manager.get_product_by_id(pid).get("STOCK_REMAINING", 0))
     cycle_res = await inventory_manager_agent.run_autonomous_cycle()
     assert cycle_res.get("success") is True
 
     new_stock = int(inventory_manager.get_product_by_id(pid).get("STOCK_REMAINING", 0))
-    assert new_stock >= (cur_stock + 10)
+    assert new_stock == 10
 
 
 @pytest.mark.asyncio

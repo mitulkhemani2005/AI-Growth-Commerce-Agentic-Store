@@ -4,16 +4,16 @@ Nova is a local agentic commerce application with a separate React frontend, Fas
 
 ## Start the project
 
-Use two terminals from the project directory. Python 3.10+ and Node 20.19+ or 22.13+ are required.
+Use two terminals from the project directory. Python 3.13+ and Node 20.19+ or 22.13+ are required.
 
 **Terminal 1 — backend**
 
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python -m pip install -r requirements-dev.lock
 # Copy .env.example to .env only when .env does not already exist.
-.\.venv\Scripts\python run.py
+uv run run.py
 ```
+
+If port 8000 is occupied, check the [existing API health endpoint](http://127.0.0.1:8000/api/health). Keep using the storefront if Nova is already running. To change the API port, launch with `uv run run.py --port 8001` and set `NOVA_API_TARGET=http://127.0.0.1:8001` in the frontend terminal before starting Vite. Keep one worker for each local store database.
 
 **Terminal 2 — frontend**
 
@@ -26,6 +26,7 @@ npm run dev
 | Service | Address |
 | --- | --- |
 | Storefront | http://127.0.0.1:5173/ |
+| 3D architecture, guided flows and graphs | http://127.0.0.1:5173/system |
 | Operations, live activity, agents | http://127.0.0.1:5173/admin |
 | Optional agent office visualization | http://127.0.0.1:5173/office/ |
 | Backend API | http://127.0.0.1:8000/ |
@@ -34,11 +35,11 @@ npm run dev
 
 The backend does **not** serve the React app or an admin HTML page. Vite owns the frontend and proxies `/api`, `/static`, and `/.well-known` to the API. For a separate production-style frontend preview, run `npm run build` followed by `npm run preview` in `frontend/`; its address is port 4173.
 
-`python run.py` deliberately runs a single backend worker without automatic reload. JSON writes and the agent fleet must not restart the application. Frontend source changes still use Vite hot reload.
+`python run.py` deliberately runs a single backend worker without automatic reload. The API starts the embedded worker once. Frontend source changes still use Vite hot reload.
 
 For backend development, `.\.venv\Scripts\python -m uvicorn backend.main:app --reload --reload-dir backend --reload-dir agents_office/app` also works. Keep only one backend instance running against a data directory. Use the explicit venv Python to avoid another Python installation's launcher.
 
-On Windows, activity snapshots retain atomic replacement and briefly retry file-sharing conflicts (`WinError 5`, `32`, or `33`), such as a reader or scanner holding the previous snapshot. Persistent permission failures remain visible and preserve the previous file. Startup also generates the complete OpenAPI schema before starting agents, so an undefined request model cannot remain hidden until `/docs` is opened.
+On Windows, legacy JSON writes use atomic replacement and briefly retry file-sharing conflicts (`WinError 5`, `32`, or `33`), such as a reader or scanner holding the previous snapshot. Persistent permission failures remain visible and preserve the previous file. Startup also generates the complete OpenAPI schema before starting agents, so an undefined request model cannot remain hidden until `/docs` is opened.
 
 ## GPU model and autonomous agents
 
@@ -55,10 +56,11 @@ and skips ngrok's browser warning so API calls return JSON and images return ima
 Check `/api/health` on the Vercel domain: it must return JSON, not the SPA HTML.
 The proxy does not supply ngrok Basic Auth credentials. The local demo's public deployment limitations below still apply.
 
-The provided local configuration uses the installed **qwen2.5:0.5b** model. Install it with `ollama pull qwen2.5:0.5b` on another machine. Ollama must be running on port 11434.
+
+The provided local configuration uses the installed **qwen3:0.6b** model. Install it with `ollama pull qwen3:0.6b` on another machine. Ollama must be running on port 11434.
 
 ```dotenv
-OLLAMA_MODEL=qwen2.5:0.5b
+OLLAMA_MODEL=qwen3:0.6b
 OLLAMA_BASE_URL=http://localhost:11434/v1
 OLLAMA_NUM_CTX=4096
 AI_ENABLED=true
@@ -68,9 +70,9 @@ PAYMENT_MODE=demo
 FRONTEND_URL=http://127.0.0.1:5173
 ```
 
-All inference paths share the configured `OLLAMA_MODEL` and one request lane. Startup and inference verify exact model identity and full GPU residency using Ollama's `/api/ps`. A missing model, unverified residency, or partial CPU offload blocks inference; another model is never silently substituted. The API stays available and exposes the reason if GPU readiness fails. Use **Load model on GPU** in Operations to retry readiness.
+Each process uses the configured `OLLAMA_MODEL` and a single inference lane. Startup and inference verify exact model identity and full GPU residency using Ollama's `/api/ps`. A missing model, unverified residency, or partial CPU offload blocks inference; another model is never silently substituted. The API stays available and exposes the reason if GPU readiness fails. Use **Load model on GPU** in Operations to retry readiness.
 
-The Operations dashboard shows model name, VRAM bytes, processor placement, completed inference requests, agent states, and session cycle counts. The **Live activity** view refreshes every two seconds and includes start, completion, error, audit, and shopper events. Inter-agent messages can be included with the Messages checkbox. Activity is persisted atomically in `data/agent_logs.json`.
+The Operations dashboard shows model name, VRAM bytes, processor placement, completed inference requests, agent states, and session cycle counts. The **Live activity** view refreshes every two seconds and includes start, completion, error, audit, and shopper events. Inter-agent messages can be included with the Messages checkbox. Activity is saved to the active store. The most recent 500 log entries are retained.
 
 Ollama's `ollama ps` should show `100% GPU`. This indicates the model is wholly GPU-resident; the Python server and normal host-side runtime still use system memory. See [Ollama's GPU verification documentation](https://docs.ollama.com/faq#how-can-i-tell-if-my-model-was-loaded-onto-the-gpu).
 
@@ -85,26 +87,74 @@ A larger model can be selected by installing it and changing `OLLAMA_MODEL`, the
 
 Background agents change the store: they audit and adjust prices, restock within the treasury budget, dispatch/advance orders, review feedback, and coordinate through persisted messages. Synthetic shoppers create demo purchases and reviews. A low treasury balance can legitimately block restocking; the activity stream records those decisions.
 
-## Payments and owner access
+## Follow a request
 
-The default payment mode is **demo**. No real money is charged, and checkout identifies the simulation clearly. For interactive Razorpay checkout, configure `PAYMENT_MODE=razorpay` and server-side test credentials, then restart. Gateway failures never become simulated successful captures. Autonomous real-money mandates are not implemented; autonomous payments remain demo-only. No live payment capture was performed during verification.
+Open **How it works** at `/system`. Drag to rotate the 3D map, select any of the six components, or follow Product search, Checkout or Refund step by step. A keyboard-accessible list is available if WebGL fails. The walkthrough illustrates the code paths. Graphs use live aggregates from `GET /api/system/overview?days=7` or `days=30`. Daily counts use UTC creation dates. Status counts cover all recorded orders, including completed orders. Inventory bars show current units. Model counters reset with the API process.
 
-Set `NOVA_ADMIN_TOKEN` in `.env` to require a bearer token for owner APIs. Enter it in the Operations access form. Never commit `.env` or expose secrets through `VITE_` variables. Existing credential values are preserved when updating runtime flags.
+1. FastAPI validates requests and scopes orders and carts to the signed-in customer in server mode. The public catalog omits wholesale costs. Operations uses a separate owner endpoint.
+2. Known shopping intents use deterministic filters. For ambiguous questions Qwen can request one validated read. The application renders prices, stock and orders from store data. Nova stores the last 24 messages per customer and keeps ordered product IDs for follow-ups, including “compare the first two” and “add the second one”. A request for checkout always goes to customer review. Owner chat has a separate read-only history and looks up inventory, sales, orders, treasury and agent activity. Each chat has a clear-history control. Local demo identity selection is for testing. Use protected access for real accounts. The Office dispatcher can pass a short task to an allowed specialist. File uploads, arbitrary SQL and third-party model overrides are disabled.
+3. The backend uses the local Ollama chat endpoint with thinking disabled and bounded output. It checks for sensitive input, screens output, validates tool arguments and prioritizes interactive requests. The default waiting capacity is eight and admission timeout is 12 seconds. A rejected or unavailable model leaves catalog and checkout controls usable. Prompt filters are defense in depth. Authorization and business constraints must stay in application code.
+4. A payment intent binds an owner, an itemized quote, a delivery address and a 15-minute stock hold. The same idempotency key reuses a matching quote. A confirmed payment writes the order, stock change, treasury entry and event in a SQL transaction. An interrupted checkout can be checked from the bag. Demo holds can be released immediately.
+5. The embedded worker delivers events and scheduled work. From **Operations → Agent fleet**, review schedules, pause or resume specialists, request a cycle, and inspect failed deliveries.
 
-`NOVA_DATA_DIR` can redirect JSON storage to a separate directory. Seed `inventory.json` before using an empty directory. Back up `data/` before using Reset Store.
+## Storage and recovery
 
-## Checks
+SQLite is the default. The first local demo uses a copy of the repository’s JSON seed in `.runtime/store`. The active database is `.runtime/store/nova.sqlite3`. Protected demo and gateway defaults use separate `.runtime/server` and `.runtime/gateway` directories and copy only the catalog. A custom `NOVA_DATA_DIR` must contain a valid `inventory.json` before the first start. Never share a directory or database across demo and gateway environments.
+
+- Set `NOVA_DATABASE_URL` to a dedicated PostgreSQL connection string for PostgreSQL. Leave it empty for SQLite. Both use the schema in `backend/schema.sql`. The first startup imports missing collections and verifies their contents. Existing SQL records take precedence on restart.
+- Orders, users, inventory and payment intents are keyed entities with JSON bodies and indexed fields. Agent state and other collections use JSON documents. The ledger records integer paise. Some operations still read whole collections and serialize writes. Measure before scaling.
+- Stop writers before backing up or restoring. Preserve the complete runtime directory and, for PostgreSQL, take a database backup with `pg_dump`. Restore to an isolated directory or database and compare stock, order counts and treasury before switching over. Changing the DSN alone does not move data between SQL databases. `NOVA_STORAGE=json` is a legacy local test adapter without SQL transaction guarantees.
+- Keep the default single-process setup for local use. To run the worker separately, set `NOVA_WORKER_MODE=external` for both processes, start exactly one `python -m backend.worker` and one API with the same database and runtime path. Job claims have a five-minute lease and five attempts. Delivery is at least once. Review side effects before retrying. Each process has independent model admission and rate limits. Use the embedded mode for a single shared GPU lane.
+- `/api/live` reports process liveness. `/api/ready` checks SQL connectivity, the external heartbeat when enabled, and GPU readiness when AI is enabled. `/api/admin/jobs` lists outstanding jobs and `POST /api/admin/jobs/{id}/retry` requeues a failed job.
+
+## Access and payments
+
+Default local mode is for a trusted loopback demo. An optional `NOVA_ADMIN_TOKEN` protects Operations and Office. For protected use, configure `NOVA_ACCESS_MODE=server`, a unique owner token and `NOVA_CUSTOMER_TOKENS` as a JSON object mapping user IDs to unique random tokens of at least 32 characters. Generate each token separately with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Enter tokens in the corresponding sign-in forms. Keep values out of Git and browser build variables. The launcher binds to loopback. Public exposure needs TLS, identity lifecycle management, a trusted proxy, shared request limits, backup and recovery drills, and a privacy review of publicly visible aggregates.
+
+### Test Razorpay with customer approval
+
+Demo checkout charges no money and never grants a mandate automatically. To use hosted Razorpay test checkout on localhost, put the test key ID and secret in the root server .env and start the API with `python run.py --razorpay-test`. Alternatively set `PAYMENT_MODE=razorpay_test` and restart the API. This profile requires an rzp_test_ key and SQL storage. It starts with the catalog in .runtime/gateway-test by default. Keep custom database URLs and data directories separate from live data. Leave the frontend on its usual development port.
+
+1. Add an item, enter the delivery address and select **Review AP2 checkout**, or ask Nova for “AP2 checkout”.
+2. Review the products, quantities and price. Approve a single checkout of up to ₹25,000. Complete the hosted test payment in Razorpay.
+3. If the window closes, open the bag again. **Check payment status** reconciles the provider record. **Resume Razorpay checkout** checks the same order before reopening it. An authorized payment awaits capture. Contact the store about a late capture before starting another payment.
+
+Nova implements a local human-present test flow. The server signs a 15-minute quote covering the exact SKUs, variants, quantities, prices, customer and delivery address. After review, the browser checks the quote and signs separate [checkout](https://ap2-protocol.org/ap2/checkout_mandate/) and [payment](https://ap2-protocol.org/ap2/payment_mandate/) mandates using a non-exportable P-256 key. Nova verifies both signatures, links the transaction hash to the Razorpay order notes and checks the approval again during settlement. A repeated approval cannot create a second gateway order.
+
+Nova acts as the local test wallet and verifier. The temporary browser key demonstrates possession for one approved quote. It does not authenticate a real-world identity, enroll an external wallet or authorize unattended payments. Razorpay Standard Checkout authenticates the instrument and captures the payment. Only the transaction hash is forwarded in payment notes. Use test data only.
+
+In this profile, **Operations → AI shoppers** runs buyer checkouts through Razorpay Test Mode. Each shopper selects an in-stock item, signs the exact checkout and payment mandates using Nova’s local synthetic buyer credential, and completes Razorpay’s hosted Netbanking mock-bank payment in Chromium. Nova checks the callback and fetches the captured payment before it records the order, deducts stock and credits the test treasury. Open **Orders & delivery** to see the confirmed order.
+
+Install Node dependencies in frontend and run npx playwright install chromium there before starting the buyer fleet. The scheduler starts with the specialist agents and AI shoppers enabled by default. Operation controls preserve an explicit pause across restarts. Use **Operations → AI shoppers** to run one shopper or the full fleet on demand. The runner uses the local API directly, requires a test key, and verifies the mock bank before submitting a payment. A pending payment is reconciled or resumed before the worker starts a new one.
+
+**Reset store data** takes priority over scheduled work and stops automated test checkout. It clears local orders and checkout holds. Existing test transactions remain available in the Razorpay Dashboard.
+
+For a browser test on port 5173, start with an empty bag and ask Nova to “order NOVA AeroPods Pro ANC Wireless Earbuds”. Confirm the reviewed bag and look for the Razorpay **Test Mode** ribbon. Choose Netbanking and select **Success** on the mock bank page. Check the verified approval on the receipt, one sale in Treasury, the stock decrement and the cleared bag. Use an order ID in either chat to verify the same record.
+
+### Protected gateway
+
+For a protected gateway configure protected access, SQL storage, `PAYMENT_MODE=razorpay`, test credentials and a separate `RAZORPAY_WEBHOOK_SECRET`. Register `POST /api/payment/webhook` for `payment.captured`, `refund.processed` and `refund.failed`. The server verifies raw-body signatures and persists deliveries before acknowledging them. It checks captured payment amount, currency and order with the gateway. A pending or uncertain refund pauses fulfillment. Reconcile late or missing captures and ambiguous refunds against provider records before taking further action. No live charge was used during development. AP2, zero-tax policy, carrier tracking and simulated shoppers are demonstrations.
+
+## Rebuild and verify
+
+Use an activated virtual environment in the repository root. Both frontend packages have lockfiles.
 
 ```powershell
-.\.venv\Scripts\python -m pytest -q
-.\.venv\Scripts\python -m ruff check backend tests
+.\.venv\Scripts\Activate.ps1
+python -m pytest -q tests
+python -m pytest -q agents_office/tests
+python -m ruff check backend tests
+npm --prefix agents_office/frontend ci
+npm --prefix agents_office/frontend run lint -- --max-warnings=0
 cd frontend
-npm run lint
+npm ci
+npm run lint -- --max-warnings=0
 npm test
-npm run build
-npm audit --omit=dev
+npm run build:all
+npx playwright install chromium
+$env:NOVA_ISOLATED_BROWSER='1'
+$env:NOVA_DISPOSABLE='1'
+npm run test:e2e
 ```
 
-Tests use disposable store data and disable the real fleet, GPU calls, and gateway. An external test is skipped by default; `--run-external` explicitly enables creating an unpaid Razorpay test order with test credentials only. Use pytest rather than running historical verification scripts directly, since standalone scripts may modify their configured data directory.
-
-The app is a local, single-process JSON application. Public deployment requires customer authentication/authorization, transactional storage with migrations, durable reservations and payment reconciliation, rate limiting, and operational monitoring. Per-file atomic writes are not multi-file database transactions. The commerce-protocol manifests, 0% tax policy, and logistics tracking are demonstrations rather than certification, tax compliance, or carrier integrations.
+The isolated browser harness starts a disposable SQLite API on port 18282 and a frontend on 15282. It disables the model, shoppers and scheduler. The checkout test writes to the disposable store. Leave `NOVA_DISPOSABLE` unset when targeting an existing store. To exercise PostgreSQL, point `NOVA_TEST_POSTGRES` at an empty test database and run `python -m pytest -q tests/test_sql_workflow.py` from the root. The optional Razorpay test is skipped unless explicitly enabled with `--run-external` and test credentials.

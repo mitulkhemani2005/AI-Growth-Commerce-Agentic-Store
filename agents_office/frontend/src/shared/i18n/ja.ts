@@ -86,7 +86,7 @@ export const ja: Record<string, string> = {
   'room.datacenter': 'データセンター',
 
   // ========== 組み込みエージェント ==========
-  'builtin.dispatcher': 'ディスパッチャー',
+  'builtin.dispatcher': 'Dispatcher Agent',
   'builtin.dispatcher.role': 'タスク振分・調整',
   'builtin.assistant': 'アシスタント',
   'builtin.assistant.role': '汎用ワークアシスタント',

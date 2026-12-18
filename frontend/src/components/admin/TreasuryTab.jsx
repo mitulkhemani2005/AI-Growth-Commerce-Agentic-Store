@@ -8,17 +8,20 @@ export default function TreasuryTab() {
   const {
     treasury,
     salaries,
+    restockPolicy,
     loadAllAdminData,
     setNegotiatingAgent,
     setIsNegotiateModalOpen,
     setIsResetConfirmModalOpen
   } = useAdmin();
-  const { catalog, refreshCatalog, showToast } = useStore();
+  const { refreshCatalog, showToast } = useStore();
+  const { ownerCatalog: catalog } = useAdmin();
 
 
   // Stock Acquisition Console state
-  const [selectedProdId, setSelectedProdId] = useState(catalog[0]?.id || 'prod_cyberflex_runner');
-  const [acquireQty, setAcquireQty] = useState(20);
+  const [selection, setSelectedProdId] = useState('');
+  const selectedProdId = selection || catalog[0]?.id || '';
+  const [requestedQty, setAcquireQty] = useState(1);
   const [isAcquiring, setIsAcquiring] = useState(false);
 
   // CEO Meeting state
@@ -26,17 +29,19 @@ export default function TreasuryTab() {
   const [meetingTranscript, setMeetingTranscript] = useState(null);
   const [isConvening, setIsConvening] = useState(false);
 
-  const bankBalance = Number(treasury?.bank_balance ?? 500000);
+  const bankBalance = Number(treasury?.bank_balance ?? 0);
   const salesRevenue = Number(treasury?.total_sales_revenue ?? 0);
   const stockSpend = Number(treasury?.total_inventory_spend ?? 0);
   const salariesPaid = Number(treasury?.total_salaries_paid ?? 0);
   const refundsProcessed = Number(treasury?.total_refunds_deducted ?? 0);
-  const netProfit = salesRevenue - stockSpend - salariesPaid;
+  const netProfit = salesRevenue - refundsProcessed - stockSpend - salariesPaid;
 
   const targetProd = catalog.find(p => p.id === selectedProdId) || catalog[0] || {};
   const basePrice = Number(targetProd.BASE_PRICE || targetProd.PRICE || 100);
   const sellingPrice = Number(targetProd.PRICE || basePrice);
   const unitMargin = sellingPrice - basePrice;
+  const stockRoom = Math.max(0, (restockPolicy?.maximum ?? 0) - (targetProd.STOCK_REMAINING ?? 0));
+  const acquireQty = Math.min(stockRoom, requestedQty);
   const totalCost = basePrice * acquireQty;
   const remainingBalance = bankBalance - totalCost;
 
@@ -51,7 +56,7 @@ export default function TreasuryTab() {
     try {
       const res = await api.acquireWholesaleStock(selectedProdId, acquireQty, 'Store Owner');
       if (res.success) {
-        showToast(`Acquired ${acquireQty} units of ${targetProd.PRODUCT_NAME}!`, 'success');
+        showToast(`Acquired ${res.quantity_acquired} units of ${targetProd.PRODUCT_NAME}!`, 'success');
         await Promise.all([loadAllAdminData(), refreshCatalog()]);
       } else {
         showToast(res.error || 'Acquisition failed', 'error');
@@ -202,7 +207,7 @@ export default function TreasuryTab() {
               <label>Select Product to Restock</label>
               <select
                 className="form-select"
-                value={selectedProdId}
+                value={selectedProdId || catalog[0]?.id || ""}
                 onChange={(e) => setSelectedProdId(e.target.value)}
               >
                 {catalog.map(p => (
@@ -250,7 +255,8 @@ export default function TreasuryTab() {
                 <input
                   type="number"
                   min="1"
-                  max="500"
+                  max={Math.max(1, stockRoom)}
+                  disabled={!stockRoom}
                   className="form-input"
                   value={acquireQty}
                   onChange={(e) => setAcquireQty(Math.max(1, parseInt(e.target.value) || 1))}
@@ -278,7 +284,7 @@ export default function TreasuryTab() {
             <button
               className="checkout-btn"
               onClick={handleAcquireStock}
-              disabled={isAcquiring || totalCost > bankBalance}
+              disabled={isAcquiring || !acquireQty || totalCost > bankBalance}
             >
               <CheckCircle size={16} />
               <span>{isAcquiring ? 'Acquiring...' : 'Acquire Stock & Pay from Bank'}</span>
@@ -435,7 +441,7 @@ export default function TreasuryTab() {
                             setIsNegotiateModalOpen(true);
                           }}
                         >
-                          Negotiate Salary
+                          {sal.agent_key === 'ceo' || agentName === 'CEO' ? 'Set CEO Salary' : 'Negotiate Salary'}
                         </button>
                       </td>
                     </tr>

@@ -1,4 +1,6 @@
 from backend.transactions import serialized
+from backend.database import paise
+from backend.config import PAYMENT_MODE, RAZORPAY_TEST
 from backend.config import DATA_DIR, data_file
 import os
 import uuid
@@ -120,7 +122,8 @@ class OrderManager:
         shipping_address: Optional[str] = None,
         payment_method: str = "Razorpay Gateway (Online)",
         payment_details: Optional[Dict[str, Any]] = None,
-        initial_status: str = "Confirmed"
+        initial_status: str = "Confirmed",
+        quote=None, clear_current=True, order_id=None
     ) -> Dict[str, Any]:
         """
         Creates an order from user cart.
@@ -130,7 +133,7 @@ class OrderManager:
             return {"success": False, "error": "New orders must be Pending or Confirmed."}
         if not payment_method or "auto-pay" in payment_method.lower() or "1-click" in payment_method.lower():
             payment_method = "Razorpay Gateway (Online)"
-        cart = cart_manager.get_cart(user_id)
+        cart = quote or cart_manager.get_cart(user_id)
         if not cart.get("items"):
             return {
                 "success": False,
@@ -138,21 +141,24 @@ class OrderManager:
             }
 
         user = cart_manager.get_user(user_id)
-        customer_name = user.get("name", "Alex Rivera") if user else "Alex Rivera"
-        address = shipping_address or (user.get("shipping_address") if user else "742 Evergreen Terrace, San Francisco, CA 94107")
+        customer_name = (user or {}).get("name") or user_id
+        address = shipping_address or (user or {}).get("shipping_address", "")
+
+        if order_id and self.get_order_by_id(order_id):
+            return {"success": False, "error": "Order reference already exists."}
 
         # Prepare items
         items_to_deduct = []
         order_items = []
-        subtotal = 0.0
+        subtotal = 0
 
         for item in cart["items"]:
             items_to_deduct.append({
                 "id": item["id"],
                 "quantity": item["quantity"]
             })
-            item_total = item["PRICE"] * item["quantity"]
-            subtotal += item_total
+            item_total = paise(item["PRICE"]) * item["quantity"] / 100
+            subtotal += paise(item["PRICE"]) * item["quantity"]
             order_items.append({
                 "id": item["id"],
                 "PRODUCT_NAME": item["PRODUCT_NAME"],
@@ -167,7 +173,7 @@ class OrderManager:
         # Atomic stock deduction in inventory.json strictly when status is Confirmed
         deducted_items = []
         if initial_status.capitalize() == "Confirmed":
-            deduct_res = inventory_manager.deduct_stock(items_to_deduct)
+            deduct_res = inventory_manager.deduct_stock(items_to_deduct, reservation_id=(payment_details or {}).get("razorpay_order_id") or "cart:" + user_id)
             if not deduct_res.get("success"):
                 return {
                     "success": False,
@@ -176,9 +182,9 @@ class OrderManager:
             deducted_items = deduct_res.get("deducted_items", [])
 
         # Calculate totals (0% Tax Free Storewide in INR)
-        total = round(subtotal, 2)
+        total = subtotal / 100
 
-        order_id = f"ORD-{datetime.utcnow().strftime('%M%S')}-{uuid.uuid4().hex[:4].upper()}"
+        order_id = order_id or f"ORD-{datetime.utcnow().strftime('%M%S')}-{uuid.uuid4().hex[:4].upper()}"
         new_order = {
             "order_id": order_id,
             "user_id": user_id,
@@ -189,7 +195,7 @@ class OrderManager:
             "tracking_number": None,
             "items": order_items,
             "currency": "INR",
-            "subtotal": round(subtotal, 2),
+            "subtotal": total, "total_paise": subtotal, "is_demo": PAYMENT_MODE == "demo",
             "tax": 0.0,
             "total": total,
             "payment_method": payment_method,
@@ -205,8 +211,10 @@ class OrderManager:
         orders.append(new_order)
         self._write_orders(orders)
 
-        # Clear cart
-        cart_manager.clear_cart(user_id)
+        from backend.reservations import release
+        release((payment_details or {}).get("razorpay_order_id") or "cart:" + user_id, user_id)
+        if clear_current:
+            cart_manager.clear_cart(user_id)
 
         # Emit event and message fleet (specialist agents, excluding CEO)
         if new_order['status'] == "Confirmed":
@@ -215,14 +223,14 @@ class OrderManager:
                 item_names = ", ".join([f"{it['PRODUCT_NAME']} (x{it['quantity']})" for it in order_items])
                 emit_store_event(
                     event_type=EventType.ORDER_CONFIRMED,
-                    source_agent="Order Management Agent",
+                    source_agent="Order Manager",
                     payload={
                         "order_id": order_id,
                         "total": total,
                         "items_summary": item_names,
                         "items": order_items,
                         "customer": customer_name,
-                        "shipping_address": address,
+                        "fulfillment": "awaiting_dispatch",
                         "payment_method": payment_method
                     },
                     priority="high"
@@ -270,6 +278,8 @@ class OrderManager:
             return {"success": False, "error": f"Order #{order_id} not found."}
 
         order = orders[order_idx]
+        if order.get("refund_status") in {"pending", "review"}:
+            return {"success": False, "error": "Refund awaiting confirmation."}
         old_status = order.get("status", "Confirmed")
         from backend.policy_engine import policy_engine
         transition = policy_engine.validate_order_state_transition(old_status, status_clean)
@@ -316,26 +326,26 @@ class OrderManager:
                         payload={
                             "order_id": order_id,
                             "tracking_number": order.get("tracking_number"),
-                            "carrier": "BlueDart Express Logistics",
+                            "carrier": "Simulated courier" if PAYMENT_MODE == "demo" or RAZORPAY_TEST else "Carrier assigned by owner",
                             "eta": "2-3 Business Days"
                         }
                     )
                 elif status_clean == "Shipped":
                     emit_store_event(
                         event_type=EventType.ORDER_SHIPPED,
-                        source_agent="Order Management Agent",
+                        source_agent="Order Manager",
                         payload={"order_id": order_id, "tracking_number": order.get("tracking_number")}
                     )
                 elif status_clean == "Delivered":
                     emit_store_event(
                         event_type=EventType.ORDER_DELIVERED,
-                        source_agent="Order Management Agent",
+                        source_agent="Order Manager",
                         payload={"order_id": order_id, "customer": order.get("customer_name")}
                     )
                 elif status_clean in ["Cancelled", "Refunded"]:
                     emit_store_event(
                         event_type=EventType.ORDER_CANCELLED,
-                        source_agent="Order Management Agent",
+                        source_agent="Order Manager",
                         payload={"order_id": order_id, "reason": notes or "Customer cancellation", "total": order.get("total", 0.0)}
                     )
             except Exception as e:
@@ -405,6 +415,8 @@ class OrderManager:
         # Eligible! Execute full refund via payment_manager
         from backend.payment_manager import payment_manager
         refund_res = payment_manager.process_refund(order_id=order_id, reason=f"[24h Auto-Approval] {reason}")
+        if refund_res.get("pending"):
+            return {**refund_res, "approved": True, "message": "Refund awaiting confirmation."}
         if not refund_res.get("success"):
             return {
                 "success": False,
@@ -448,6 +460,7 @@ class OrderManager:
 
         # Update order status & refund info
         order["status"] = "Refunded"
+        order["refund_status"] = "processed"
         order["refund_details"] = refund_details
         order["refunded_at"] = datetime.now(timezone.utc).isoformat()
 

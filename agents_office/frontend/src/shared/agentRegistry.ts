@@ -1,3 +1,4 @@
+import { officeFetch } from './officeApi';
 /**
  * Agent 注册表 — 前端唯一数据源。
  *
@@ -46,13 +47,13 @@ let loadPromise: Promise<AgentRegistryEntry[]> | null = null;
 
 function getFallbackAgents(): AgentRegistryEntry[] {
   return [
-    { slug: 'ceo', displayName: 'CEO Agent', role: 'Fleet Commander & Store Strategist', color: '#ef4444', roomId: 'manager', phaserAgentId: 'agt_ceo', isDispatcher: false },
+    { slug: 'ceo', displayName: 'CEO', role: 'Fleet Commander & Store Strategist', color: '#ef4444', roomId: 'manager', phaserAgentId: 'agt_ceo', isDispatcher: false },
     { slug: 'price_manager', displayName: 'Price Manager', role: 'Head of Dynamic Pricing & Margins', color: '#f59e0b', roomId: 'workspace', phaserAgentId: 'agt_price', isDispatcher: false },
     { slug: 'inventory_manager', displayName: 'Inventory Manager', role: 'Warehouse Logistics & Restocking', color: '#10b981', roomId: 'datacenter', phaserAgentId: 'agt_inventory', isDispatcher: false },
     { slug: 'order_manager', displayName: 'Order Manager', role: 'Order Lifecycle & SLA Governance', color: '#3b82f6', roomId: 'workspace', phaserAgentId: 'agt_order', isDispatcher: false },
     { slug: 'finance_manager', displayName: 'Finance Manager', role: 'Chief Financial Officer & Refunds', color: '#8b5cf6', roomId: 'meeting', phaserAgentId: 'agt_finance', isDispatcher: false },
     { slug: 'dispatcher', displayName: 'Dispatcher Agent', role: 'Express Fulfillment & Intent Router', color: '#06b6d4', roomId: 'showroom', phaserAgentId: 'agt_dispatcher', isDispatcher: true },
-    { slug: 'review_manager', displayName: 'Review Manager', role: 'Customer Sentiment & Reviews Lead', color: '#ec4899', roomId: 'meeting', phaserAgentId: 'agt_review', isDispatcher: false },
+    { slug: 'review_manager', displayName: 'Review and Feedback', role: 'Customer Sentiment & Reviews Lead', color: '#ec4899', roomId: 'meeting', phaserAgentId: 'agt_review', isDispatcher: false },
   ];
 }
 
@@ -66,10 +67,10 @@ export function loadAgentRegistry(): Promise<AgentRegistryEntry[]> {
   if (cachedAgents) return Promise.resolve(cachedAgents);
   if (loadPromise) return loadPromise;
 
-  loadPromise = fetch('/api/v1/office/agent-registry')
+  loadPromise = officeFetch('/api/v1/office/agent-registry')
     .then((r) => r.json())
     .then((envelope) => {
-      const raw: any[] = envelope?.data?.agents || [];
+      const raw: Array<{slug:string;display_name:string;role:string;color:string;room_id:string;phaser_agent_id:string;is_dispatcher:boolean}> = envelope?.data?.agents || [];
       if (raw.length === 0) throw new Error('empty registry');
       cachedAgents = raw.map((a) => ({
         slug: a.slug,

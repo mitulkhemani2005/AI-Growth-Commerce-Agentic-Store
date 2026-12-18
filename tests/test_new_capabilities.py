@@ -84,7 +84,8 @@ async def test_ai_chat_ap2_and_razorpay_checkout():
         user_id=uid
     )
     assert ap2_chat_res.get("response") is not None
-    assert ap2_chat_res.get("action_data", {}).get("autonomous_agent_pay", {}).get("success") is True
+    assert ap2_chat_res["checkout_payload"]["requires_confirmation"] is True
+    assert cart_manager.get_cart(uid)["item_count"] == 1
     assert "AP2" in ap2_chat_res.get("response")
     
     # Setup cart again with second product

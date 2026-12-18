@@ -197,11 +197,11 @@ event_router = EventRouter()
 def dispatch_agent_event_message(event: Event):
     """
     Translates store lifecycle events into rich inter-agent messages between specialist agents.
-    RULE: The CEO Agent is EXPLICITLY EXCLUDED from sending event-level messages.
+    RULE: The CEO is EXPLICITLY EXCLUDED from sending event-level messages.
     """
     from backend.admin_agents import message_bus
 
-    # If the source is CEO Agent, do not broadcast event-level messaging spam
+    # If the source is CEO, do not broadcast event-level messaging spam
     if event.source_agent and "ceo" in event.source_agent.lower():
         return
 
@@ -214,7 +214,7 @@ def dispatch_agent_event_message(event: Event):
         items_summary = p.get("items_summary") or f"{len(p.get('items', []))} item(s)"
         # 1. Order Manager notifies Dispatcher Agent
         message_bus.publish(
-            from_agent="Order Management Agent",
+            from_agent="Order Manager",
             to_agent="Dispatcher Agent",
             subject="ORDER_CONFIRMED",
             payload={
@@ -227,10 +227,10 @@ def dispatch_agent_event_message(event: Event):
             priority="high",
             correlation_id=event.correlation_id
         )
-        # 2. Order Manager notifies Finance Manager Agent
+        # 2. Order Manager notifies Finance Manager
         message_bus.publish(
-            from_agent="Order Management Agent",
-            to_agent="Finance Manager Agent",
+            from_agent="Order Manager",
+            to_agent="Finance Manager",
             subject="ORDER_PAYMENT_CAPTURED",
             payload={
                 "order_id": oid,
@@ -245,11 +245,11 @@ def dispatch_agent_event_message(event: Event):
     elif etype == EventType.ORDER_DISPATCHED:
         oid = p.get("order_id", "Unknown")
         trk = p.get("tracking_number", "TRK-Pending")
-        carrier = p.get("carrier", "BlueDart Express")
+        carrier = p.get("carrier", "Carrier")
         # Dispatcher notifies Order Manager
         message_bus.publish(
             from_agent="Dispatcher Agent",
-            to_agent="Order Management Agent",
+            to_agent="Order Manager",
             subject="ORDER_DISPATCHED",
             payload={
                 "order_id": oid,
@@ -265,7 +265,7 @@ def dispatch_agent_event_message(event: Event):
     elif etype == EventType.ORDER_SHIPPED:
         oid = p.get("order_id", "Unknown")
         message_bus.publish(
-            from_agent="Order Management Agent",
+            from_agent="Order Manager",
             to_agent="Dispatcher Agent",
             subject="ORDER_SHIPPED",
             payload={"order_id": oid, "status": "Shipped", "tracking_number": p.get("tracking_number")},
@@ -276,8 +276,8 @@ def dispatch_agent_event_message(event: Event):
     elif etype == EventType.ORDER_DELIVERED:
         oid = p.get("order_id", "Unknown")
         message_bus.publish(
-            from_agent="Order Management Agent",
-            to_agent="Review and Feedback Manager",
+            from_agent="Order Manager",
+            to_agent="Review and Feedback",
             subject="ORDER_DELIVERED",
             payload={"order_id": oid, "customer": p.get("customer", ""), "action_required": "Track customer satisfaction and solicit verified review."},
             priority="normal",
@@ -287,8 +287,8 @@ def dispatch_agent_event_message(event: Event):
     elif etype in [EventType.ORDER_CANCELLED, EventType.REFUND_REQUESTED]:
         oid = p.get("order_id", "Unknown")
         message_bus.publish(
-            from_agent="Order Management Agent",
-            to_agent="Finance Manager Agent",
+            from_agent="Order Manager",
+            to_agent="Finance Manager",
             subject="REFUND_REQUEST",
             payload={"order_id": oid, "reason": p.get("reason", "Customer cancellation"), "total": float(p.get("total", 0.0)), "action_required": "Evaluate 24h non-shipped refund policy and disburse funds."},
             priority="high",
@@ -300,8 +300,8 @@ def dispatch_agent_event_message(event: Event):
         amt = float(p.get("amount") or p.get("total", 0.0))
         # Finance notifies Order Manager
         message_bus.publish(
-            from_agent="Finance Manager Agent",
-            to_agent="Order Management Agent",
+            from_agent="Finance Manager",
+            to_agent="Order Manager",
             subject="REFUND_COMPLETED",
             payload={"order_id": oid, "amount": amt, "status": "Refunded", "details": f"Refund of ₹{amt:,.2f} disbursed to customer."},
             priority="high",
@@ -309,8 +309,8 @@ def dispatch_agent_event_message(event: Event):
         )
         # Finance notifies Inventory Manager to restock
         message_bus.publish(
-            from_agent="Finance Manager Agent",
-            to_agent="Inventory Manager Agent",
+            from_agent="Finance Manager",
+            to_agent="Inventory Manager",
             subject="RESTOCK_CANCELLED_ITEMS",
             payload={"order_id": oid, "items": p.get("items", []), "action_required": "Restock returned items into warehouse inventory."},
             priority="normal",
@@ -323,8 +323,8 @@ def dispatch_agent_event_message(event: Event):
         pid = p.get("payment_id", "")
         # Finance notifies Order Manager
         message_bus.publish(
-            from_agent="Finance Manager Agent",
-            to_agent="Order Management Agent",
+            from_agent="Finance Manager",
+            to_agent="Order Manager",
             subject="PAYMENT_RECEIVED",
             payload={"order_id": oid, "payment_id": pid, "amount": amt, "method": p.get("payment_method", "Razorpay Gateway")},
             priority="normal",
@@ -337,8 +337,8 @@ def dispatch_agent_event_message(event: Event):
         pid = p.get("product_id") or p.get("id", "")
         # Inventory Manager notifies Price Manager
         message_bus.publish(
-            from_agent="Inventory Manager Agent",
-            to_agent="Price Manager Agent",
+            from_agent="Inventory Manager",
+            to_agent="Price Manager",
             subject="LOW_STOCK_SCARCITY_ALERT",
             payload={"product_id": pid, "product_name": pname, "stock_remaining": stock, "action_required": "Evaluate margin surge for remaining stock."},
             priority="high",
@@ -352,8 +352,8 @@ def dispatch_agent_event_message(event: Event):
         cost = float(p.get("total_cost", 0.0))
         # Inventory Manager notifies Price Manager
         message_bus.publish(
-            from_agent="Inventory Manager Agent",
-            to_agent="Price Manager Agent",
+            from_agent="Inventory Manager",
+            to_agent="Price Manager",
             subject="INVENTORY_RESTOCKED",
             payload={"product_id": pid, "product_name": pname, "quantity_added": qty, "action_required": "Normalize selling price following stock replenishment."},
             priority="normal",
@@ -362,8 +362,8 @@ def dispatch_agent_event_message(event: Event):
         if cost > 0:
             # Inventory Manager notifies Finance Manager
             message_bus.publish(
-                from_agent="Inventory Manager Agent",
-                to_agent="Finance Manager Agent",
+                from_agent="Inventory Manager",
+                to_agent="Finance Manager",
                 subject="STOCK_PURCHASE_COMPLETED",
                 payload={"product_id": pid, "product_name": pname, "quantity": qty, "cost": cost},
                 priority="normal",
@@ -376,8 +376,8 @@ def dispatch_agent_event_message(event: Event):
         old_p = float(p.get("old_price", 0.0))
         # Price Manager notifies Inventory Manager
         message_bus.publish(
-            from_agent="Price Manager Agent",
-            to_agent="Inventory Manager Agent",
+            from_agent="Price Manager",
+            to_agent="Inventory Manager",
             subject="PRICE_ADJUSTED",
             payload={"product_id": p.get("product_id", ""), "product_name": pname, "old_price": old_p, "new_price": new_p, "reason": p.get("reason", "Dynamic pricing recalibration")},
             priority="normal",
@@ -387,10 +387,9 @@ def dispatch_agent_event_message(event: Event):
     elif etype == EventType.REVIEW_SUBMITTED:
         pname = p.get("product_name", "Product")
         rating = p.get("rating", 5)
-        # Review Manager notifies Price Manager
         message_bus.publish(
-            from_agent="Review and Feedback Manager",
-            to_agent="Price Manager Agent",
+            from_agent=event.source_agent if event.source_agent != "Review and Feedback" else "Storefront",
+            to_agent="Review and Feedback",
             subject="REVIEW_SUBMITTED",
             payload={"product_id": p.get("product_id", ""), "product_name": pname, "rating": rating, "review": str(p.get("review_text", ""))[:100]},
             priority="normal",
@@ -440,6 +439,10 @@ def emit_store_event(
         payload=payload or {},
         priority=priority
     )
+    from backend import database
+    if database.ENABLED:
+        database.enqueue("event", evt.to_dict(), evt.event_id)
+        return evt
     try:
         dispatch_agent_event_message(evt)
     except Exception as e:

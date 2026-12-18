@@ -1,6 +1,6 @@
 import Phaser from 'phaser';
 
-type EventCallback = (...args: any[]) => void;
+type EventCallback = (...args: never[]) => void;
 
 class GameEventBus {
   private emitter = new Phaser.Events.EventEmitter();
@@ -14,19 +14,19 @@ class GameEventBus {
     return this.gameInstance;
   }
 
-  emit(event: string, ...args: any[]) {
+  emit(event: string, ...args: unknown[]) {
     this.emitter.emit(event, ...args);
   }
 
-  on(event: string, callback: EventCallback, context?: any) {
+  on(event: string, callback: EventCallback, context?: unknown) {
     this.emitter.on(event, callback, context);
   }
 
-  once(event: string, callback: EventCallback, context?: any) {
+  once(event: string, callback: EventCallback, context?: unknown) {
     this.emitter.once(event, callback, context);
   }
 
-  off(event: string, callback?: EventCallback, context?: any) {
+  off(event: string, callback?: EventCallback, context?: unknown) {
     this.emitter.off(event, callback, context);
   }
 }

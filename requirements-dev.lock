@@ -2,6 +2,9 @@ annotated-doc==0.0.5
 annotated-types==0.8.0
 anyio==4.16.0
 certifi==2026.10.23
+cffi==2.1.1
+cryptography==48.0.1
+pycparser==3.12
 charset-normalizer==3.5.2
 click==8.5.0
 colorama==0.4.6
@@ -34,3 +37,7 @@ typing-inspection==0.4.4
 typing_extensions==4.16.0
 urllib3==2.8.0
 uvicorn==0.54.0
+
+psycopg==3.3.10
+psycopg-binary==3.3.10
+tzdata==2026.2

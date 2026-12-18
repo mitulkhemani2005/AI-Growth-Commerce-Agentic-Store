@@ -220,12 +220,5 @@ def generate_image(prompt: str, size: str = "1024x1024", style: str = "vivid") -
 
 
 def execute_tool(tools_key: str, func_name: str, args: Dict[str, Any]) -> Any:
-    """根据 tools_key 路由到对应的工具执行器。"""
-    if tools_key == "DATA_ENGINEER_TOOLS":
-        return execute_data_tool(func_name, args)
-    elif tools_key == "DATA_ANALYST_TOOLS":
-        return execute_analyst_tool(func_name, args)
-    elif tools_key == "DESIGNER_TOOLS":
-        return execute_designer_tool(func_name, args)
-    else:
-        return execute_product_tool(func_name, args)
+    """Office agents can discuss tasks but cannot run code, open files or access providers."""
+    return {"error": "Office agents are read-only. Use the authenticated Operations controls."}
