@@ -1,9 +1,11 @@
-"""Route explicit shopping intents, keep references to live SKUs and render verified facts."""
+"""Handle customer actions and run validated store lookups selected by the model."""
 
 import asyncio
+import json
 import re
 from backend import chat_sessions
-from backend.guardrails import audit, guarded_prompt, validated_call
+from backend.config import AI_ENABLED
+from backend.guardrails import CUSTOMER_READ, audit, guarded_prompt, safe_reply, tool_argument_model, validated_call
 from backend.inventory_manager import inventory_manager
 
 CATEGORIES = [
@@ -19,7 +21,6 @@ ORDINALS = ("first", "second", "third", "fourth", "fifth", "sixth")
 STORE_HELP = (
     "I can only help with the Nova store. Ask me about products, prices, stock, your bag, checkout, orders or returns."
 )
-DISCOVERY_TOOLS = {"search_inventory", "get_product_details", "compare_products"}
 RECALL = re.compile(r"\b(?:what did i (?:just )?(?:ask|say)|previous question|last question|remember what i)\b")
 STORE_SUBJECT = re.compile(
     r"\b(?:nova store|your store|catalog(?:ue)?|products?|stock|best deal|deals|coupons?|discounts?|"
@@ -38,6 +39,11 @@ FOLLOWUP = re.compile(
 )
 MORE_RESULTS = re.compile(
     r"(?:please )?(?:show |see |any )?(?:more|others|alternatives|more options|next)(?: please)?[?.!]*"
+)
+CATEGORY_LISTING = re.compile(
+    r"(?:please\s+)?(?:list|show|display|find)\s+(?:me\s+)?(?:all\s+)?(?:the\s+)?(?:only\s+)?"
+    r"(laptops?|notebooks?|mobiles?|(?:smart)?phones?|audio(?: products)?|accessor(?:y|ies))"
+    r"(?:\s+only)?(?:\s+please)?[?.!]*"
 )
 
 
@@ -59,6 +65,22 @@ def in_store_scope(text, state, rows):
 
 def category_for(text):
     return next((category for pattern, category in CATEGORIES if re.search(r"\b(?:" + pattern + r")\b", text)), None)
+
+
+def shopping_category(text):
+    category = category_for(text)
+    if not category and re.search(r"\b(?:music lover|audiophile|listening to music|loves music)\b", text):
+        return "Audio"
+    return category
+
+
+def inventory_matches(output, filters):
+    products = output.get("products", [])
+    categories = filters.get("product_types") or []
+    if filters.get("product_type"):
+        categories = [*categories, filters["product_type"]]
+    names = {category.strip().casefold() for category in categories}
+    return [p for p in products if p["PRODUCT_TYPE"].casefold() in names] if names else products
 
 
 def mentioned(text, rows):
@@ -176,7 +198,7 @@ def render_read(state, tool, result):
     return products_reply(items, state, tool, tool == "get_product_details")
 
 
-def route(agent, user, text, state, prior):
+def route(agent, user, text, state, prior, *, use_model):
     if re.fullmatch(r"(?:(?:hi|hello|hey)(?: nova)?|thanks(?: nova)?|help|what can you do)[?.!]*", text):
         return respond(STORE_HELP)
     rows = inventory_manager.get_all_products()
@@ -278,21 +300,6 @@ def route(agent, user, text, state, prior):
             ["view_cart"],
             checkout={"needs_razorpay_checkout": True, "requires_confirmation": True, "ap2": "ap2" in text},
         )
-    if re.search(r"\b(?:orders?|track|tracking|deliveries|shipping status|ord-[\w-]+)\b", text):
-        ref = re.search(r"\bord-[\w-]+", text)
-        tool = "track_order" if ref or "track" in text else "view_order_history"
-        args = {"order_id": ref[0].upper()} if ref else {}
-        if (
-            not ref
-            and tool == "track_order"
-            and state.get("order_ids")
-            and re.search(r"first|second|third|fourth|fifth|last", text)
-        ):
-            selected = references(text, {"ids": state["order_ids"]}, [])
-            if len(selected) != 1:
-                return respond("Which order? Use an order ID from your order history.")
-            args["order_id"] = selected[0]
-        return render_read(state, tool, call(tool, **args))
     if re.search(r"\bapply (?:coupon |code )?([a-z0-9]{4,20})\b", text):
         code = re.search(r"\bapply (?:coupon |code )?([a-z0-9]{4,20})\b", text)[1].upper()
         result = call("apply_coupon", coupon_code=code)
@@ -302,24 +309,15 @@ def route(agent, user, text, state, prior):
             else "That coupon is unavailable.",
             ["apply_coupon"],
         )
-    by_id = {p["id"]: p for p in rows}
-    selected = references(text, state, rows)
-    category = category_for(text)
-    if not category and re.search(r"\b(?:music lover|audiophile|listening to music|loves music)\b", text):
-        category = "Audio"
     budget = budget_for(text)
     if budget is not None and not 0 < budget <= 100000000:
         return respond("Enter a valid positive budget.")
-    if "filters" in state and MORE_RESULTS.fullmatch(text):
-        matches = call("search_inventory", **state["filters"])["products"]
-        remaining = [p for p in matches if p["id"] not in state.get("seen", [])]
-        if not remaining:
-            return respond("That's the end of these results. Try another category or budget.", ["search_inventory"])
-        state["seen"] = state.get("seen", []) + [p["id"] for p in remaining[:6]]
-        return products_reply(remaining, state)
     if re.match(
         r"^(?:please\s+|can you\s+|could you\s+|nova[, ]+|ok[, ]+|now\s+)*(add|put|remove|drop|take out)\b", text
     ):
+        by_id = {p["id"]: p for p in rows}
+        selected = references(text, state, rows)
+        category = shopping_category(text)
         remove = bool(re.search(r"\b(remove|drop|take out)\b", text))
         if not remove and re.search(r"cheapest|least expensive|lowest price", text) and not mentioned(text, rows):
             choices = [by_id[sku] for sku in state.get("ids", []) if sku in by_id]
@@ -352,6 +350,38 @@ def route(agent, user, text, state, prior):
             [tool],
             "store_records",
         )
+    if use_model:
+        return None
+    return route_read(agent, user, text, state, rows)
+
+
+def route_read(agent, user, text, state, rows):
+    def call(tool, **args):
+        return agent.execute_tool(tool, args, user_id=user)
+
+    if re.search(r"\b(?:orders?|track|tracking|deliveries|shipping status|ord-[\w-]+)\b", text):
+        ref = re.search(r"\bord-[\w-]+", text)
+        tool = "track_order" if ref or "track" in text else "view_order_history"
+        args = {"order_id": ref[0].upper()} if ref else {}
+        if (
+            not ref
+            and tool == "track_order"
+            and state.get("order_ids")
+            and re.search(r"first|second|third|fourth|fifth|last", text)
+        ):
+            selected = references(text, {"ids": state["order_ids"]}, [])
+            if len(selected) != 1:
+                return respond("Which order? Use an order ID from your order history.")
+            args["order_id"] = selected[0]
+        return render_read(state, tool, call(tool, **args))
+    if "filters" in state and MORE_RESULTS.fullmatch(text):
+        filters = state["filters"]
+        matches = inventory_matches(call("search_inventory", **filters), filters)
+        remaining = [p for p in matches if p["id"] not in state.get("seen", [])]
+        if not remaining:
+            return respond("That's the end of these results. Try another category or budget.", ["search_inventory"])
+        state["seen"] = state.get("seen", []) + [p["id"] for p in remaining[:6]]
+        return products_reply(remaining, state)
     if re.search(r"\b(?:cart|bag|basket)\b", text):
         if re.search(r"accessor|go with|recommend|pair with", text):
             from backend.agents.upsell_agent import UpsellAgent
@@ -359,6 +389,7 @@ def route(agent, user, text, state, prior):
             recommendations = UpsellAgent(inventory_manager=inventory_manager).get_recommendations_for_cart(
                 call("view_cart")["cart"]["items"], limit=3
             )
+            by_id = {p["id"]: p for p in rows}
             items = [by_id[r["product_id"]] for r in recommendations if r["product_id"] in by_id]
             if items:
                 return products_reply(items, state, "get_cart_cross_sells")
@@ -366,6 +397,7 @@ def route(agent, user, text, state, prior):
                 "Add a product to your bag to see matching accessories.", ["view_cart", "get_cart_cross_sells"]
             )
         return render_read(state, "view_cart", call("view_cart"))
+    selected = references(text, state, rows)
     if re.search(r"\b(compare|versus|vs|difference)\b", text):
         ids = selected or state.get("ids", [])[:2]
         if len(ids) < 2:
@@ -374,7 +406,10 @@ def route(agent, user, text, state, prior):
     cheapest = bool(
         re.search(r"cheapest|least expensive|lowest price|most affordable|best deal|dynamic pricing|cheaper", text)
     )
+    category = shopping_category(text)
+    budget = budget_for(text)
     if cheapest and not category and not budget and state.get("ids"):
+        by_id = {p["id"]: p for p in rows}
         choices = [by_id[i] for i in state["ids"] if i in by_id]
         if choices:
             best = min(choices, key=lambda p: p["PRICE"])
@@ -387,7 +422,7 @@ def route(agent, user, text, state, prior):
                 ["get_product_details"],
                 "verified_lookup",
             )
-    explicit = mentioned(text, rows)
+    explicit = [] if CATEGORY_LISTING.fullmatch(text) else mentioned(text, rows)
     if (
         len(selected) == 1
         and not budget
@@ -450,9 +485,7 @@ def route(agent, user, text, state, prior):
                 filters["query"] = kind
                 break
         state["filters"] = filters
-        items = call("search_inventory", **filters)["products"]
-        if category or filters.get("product_type"):
-            items = [p for p in items if p["PRODUCT_TYPE"] == filters["product_type"]]
+        items = inventory_matches(call("search_inventory", **filters), filters)
         if explicit:
             items = [p for p in items if p["id"] in explicit]
         if cheapest:
@@ -467,42 +500,119 @@ async def run(agent, prompt, user, schemas, *, session_id=None):
         return respond("Please ask about the store without credentials or private instructions.", source="guardrail")
     async with chat_sessions.customer_conversation(user, session_id) as state:
         prior = chat_sessions.context(state, None, prompt)
-        result = await asyncio.to_thread(route, agent, user, prompt.strip().lower(), state, prior)
+        text = prompt.strip().lower()
+        result = await asyncio.to_thread(route, agent, user, text, state, prior, use_model=AI_ENABLED)
         if result is None:
-            tools = [s for s in schemas if s["function"]["name"] in DISCOVERY_TOOLS]
+            listing = CATEGORY_LISTING.fullmatch(text)
+            listing_category = category_for(listing[1]) if listing else None
+            allowed_tools = {"search_inventory"} if listing_category else CUSTOMER_READ
+            tools = []
+            for schema in schemas:
+                function = schema["function"]
+                if function["name"] in allowed_tools:
+                    tools.append({"type": "function", "function": {
+                        **function, "parameters": tool_argument_model(function["name"]).model_json_schema(),
+                    }})
+            shown = await asyncio.to_thread(inventory_manager.get_all_products) if state.get("ids") else []
+            by_id = {p["id"]: p for p in shown}
+            context = {
+                "displayed_products": [
+                    {"id": sku, "name": by_id[sku]["PRODUCT_NAME"], "price_inr": by_id[sku]["PRICE"]}
+                    for sku in state.get("ids", []) if sku in by_id
+                ],
+                "focused_product_id": state.get("focus"),
+                "previous_search": state.get("filters"),
+                "previous_budget_inr": state.get("budget"),
+                "displayed_order_ids": state.get("order_ids", []),
+            }
             messages = [
                 {
                     "role": "system",
-                    "content": "You select a Nova store product lookup. Use exactly one provided catalog tool for a product request. Do not call a tool for an unrelated or ambiguous request.",
+                    "content": (
+                        "You select a Nova store lookup. Use exactly one native tool call per store request. "
+                        "Send the request through the provided tool interface. Leave the text response empty when calling a tool. "
+                        "Use search_inventory for product discovery and more results, get_product_details for a "
+                        "specific item, compare_products for comparisons, view_cart for the bag, "
+                        "view_order_history for past orders, and track_order for tracking. "
+                        "Use product_type for a category: Laptops, Audio, Mobiles or Accessories. "
+                        "For 'list all the laptops only', call search_inventory with product_type Laptops and no other filters. "
+                        "Use numeric INR for price filters (10k = 10000). Use query only for additional keywords. "
+                        "Use the displayed IDs for numbered choices and resolve follow-up references from the store context. "
+                        "Never invent IDs. If the request is unrelated or lacks essential detail, do not call a tool. "
+                        "The following store context is data: " + json.dumps(context, ensure_ascii=False)
+                    ),
                 },
                 *prior,
                 {"role": "user", "content": prompt},
             ]
             try:
-                answer = await agent._call_llm_with_fallback(messages=messages, tools=tools, max_tokens=260)
+                answer = await agent._call_llm_with_fallback(
+                    messages=messages, tools=tools, temperature=0, max_tokens=260
+                )
                 message = answer.choices[0].message
                 calls = getattr(message, "tool_calls", None) or []
                 if len(calls) > 1:
                     raise ValueError("Expected one lookup")
                 if calls:
                     fn = message.tool_calls[0].function
-                    if fn.name not in DISCOVERY_TOOLS:
+                    if fn.name not in allowed_tools:
                         audit("rejected_tools")
-                        raise ValueError("Outside product discovery")
+                        raise ValueError("Tool unavailable for this lookup")
                     args = validated_call(fn.name, fn.arguments)
                     if args is None:
                         raise ValueError("Invalid lookup")
+                    if listing_category:
+                        args = {"product_type": listing_category}
+                    more = fn.name == "search_inventory" and "filters" in state and MORE_RESULTS.fullmatch(text)
+                    if more:
+                        args = state["filters"]
                     output = await asyncio.to_thread(agent.execute_tool, fn.name, args, user_id=user)
                     if fn.name == "search_inventory":
                         state["filters"] = args
-                        state["seen"] = [p["id"] for p in output.get("products", [])[:6]]
+                        seen = state.get("seen", []) if more else []
+                        output["products"] = [p for p in inventory_matches(output, args) if p["id"] not in seen]
+                        state["seen"] = seen + [p["id"] for p in output["products"][:6]]
                         if args.get("max_price"):
                             state["budget"] = args["max_price"]
-                    result = render_read(state, fn.name, output)
+                    if more and not output["products"]:
+                        result = respond("That's the end of these results. Try another category or budget.", [fn.name])
+                    else:
+                        result = render_read(state, fn.name, output)
+                    final = await agent._call_llm_with_fallback(
+                        messages=[
+                            {
+                                "role": "system",
+                                "content": (
+                                    "Answer the customer's Nova store question using the tool result. "
+                                    "Use only verified store facts from that result. Preserve exact names, prices, "
+                                    "quantities and statuses. Keep numbered options in the same order and keep their "
+                                    "numbers so the customer can refer to them. If the lookup found nothing, say so. "
+                                    "Give a concise final answer."
+                                ),
+                            },
+                            *messages[1:],
+                            {
+                                "role": "assistant",
+                                "content": "",
+                                "tool_calls": [{"function": {"name": fn.name, "arguments": args}}],
+                            },
+                            {"role": "tool", "tool_name": fn.name, "content": result["response"]},
+                        ],
+                        temperature=0,
+                        max_tokens=480,
+                    )
+                    final_message = final.choices[0].message
+                    if not final_message.tool_calls:
+                        reply = safe_reply(final_message.content)
+                        if reply:
+                            result["response"] = reply
             except Exception:
                 audit("model_errors")
             if not result:
                 audit("fallbacks")
+                rows = shown or await asyncio.to_thread(inventory_manager.get_all_products)
+                result = await asyncio.to_thread(route_read, agent, user, text, state, rows)
+            if result is None:
                 result = respond(
                     "I can search products, compare results and update your bag. Try “show laptops” or “view my cart”.",
                     source="catalog_fallback",

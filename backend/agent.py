@@ -3,7 +3,7 @@ from backend.config import AI_ENABLED
 Customer AI Commerce Agent ('Nova')
 ===================================
 Autonomous customer-facing AI agent for the Nova.
-Powered by local Ollama LLM (qwen3:0.6b / llama3.1:8b) with native high-level tool calling.
+Powered by local Ollama LLM (qwen3:0.6b) with validated tool requests.
 
 Capabilities:
   - Product Catalog Discovery & Multi-Factor Filtering

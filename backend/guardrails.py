@@ -77,6 +77,11 @@ class Track(StrictArgs):
     order_id: str | None = Field(None, max_length=80)
 
 
+def tool_argument_model(name):
+    return {"compare_products": Compare, "search_inventory": Search, "track_order": Track,
+            "get_product_details": Product}.get(name, StrictArgs)
+
+
 def validated_call(name, raw, *, owner=False):
     try:
         if name not in (OWNER_READ if owner else CUSTOMER_READ):
@@ -87,7 +92,7 @@ def validated_call(name, raw, *, owner=False):
             raw = json.loads(raw)
         if not isinstance(raw, dict) or any(isinstance(v, float) and not math.isfinite(v) for v in raw.values()):
             raise ValueError("Bad arguments")
-        spec = {"compare_products": Compare, "search_inventory": Search, "track_order": Track, "get_product_details": Product}.get(name, StrictArgs)
+        spec = tool_argument_model(name)
         if spec is Product and "product_id" in raw and not raw.get("product_name_or_id"):
             raw = dict(raw)
             raw["product_name_or_id"] = raw.pop("product_id")

@@ -555,7 +555,8 @@ class OfficeStore:
 
     def list_models(self) -> List[Dict[str, Any]]:
         return [
-            {"model_name": "ollama/qwen3:0.6b", "provider": "ollama", "input_price": 0.0, "output_price": 0.0},
+            {"model_name": "ollama/" + os.getenv("OLLAMA_MODEL", "qwen3:0.6b"), "provider": "ollama",
+             "input_price": 0.0, "output_price": 0.0},
         ]
 
     def _product_store(self):

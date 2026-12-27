@@ -69,12 +69,34 @@ def test_store_tools_followups_and_isolated_memory():
     assert "no earlier" in ask("What did I ask?", "third")["response"]
 
 
-def test_read_tool_from_qwen_and_blocked_model_write(monkeypatch):
-    async def completion(*, messages, tools, **kwargs):
+@pytest.mark.parametrize("final_outcome", ["reply", "blocked", "unavailable"])
+def test_read_tool_from_qwen_and_blocked_model_write(monkeypatch, final_outcome):
+    monkeypatch.setattr("backend.shop_dialogue.AI_ENABLED", True)
+    product_name = next(row["PRODUCT_NAME"] for row in inventory_manager.get_all_products()
+                        if row["PRODUCT_TYPE"] == "Audio")
+    final_reply = f"For an audio gift, consider {product_name}."
+    tool_results = []
+
+    async def completion(*, messages, tools=None, **kwargs):
+        if messages[-1]["role"] == "tool":
+            assert not tools
+            assert messages[-3] == {"role": "user", "content": "Show laptops under 10k"}
+            assert messages[-2]["role"] == "assistant"
+            assert messages[-2]["tool_calls"][0]["function"]["name"] == "search_inventory"
+            assert messages[-1]["tool_name"] == "search_inventory"
+            tool_results.append(messages[-1]["content"])
+            assert product_name in tool_results[-1]
+            assert "₹2,000.00" in tool_results[-1]
+            assert "BASE_PRICE" not in tool_results[-1]
+            if final_outcome == "unavailable":
+                raise TimeoutError("Response generation timed out")
+            content = final_reply if final_outcome == "reply" else "secret=private"
+            msg = SimpleNamespace(tool_calls=[], content=content)
+            return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
         names = {tool["function"]["name"] for tool in tools}
         assert "search_inventory" in names and "add_to_cart" not in names
         assert all(m["role"] != "system" for m in messages[1:])
-        if "brother" in messages[-1]["content"]:
+        if "laptops" in messages[-1]["content"]:
             fn = SimpleNamespace(name="search_inventory", arguments='{"product_type":"Audio"}')
         else:
             fn = SimpleNamespace(name="add_to_cart", arguments='{"product_name_or_id":"prod_001"}')
@@ -82,9 +104,53 @@ def test_read_tool_from_qwen_and_blocked_model_write(monkeypatch):
         return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
 
     monkeypatch.setattr(main.commerce_agent, "_call_llm_with_fallback", completion)
-    assert ask("I need a gift for my brother")["tool_calls"] == [{"name": "search_inventory"}]
-    assert ask("I need a gift for my sister")["response_source"] == "catalog_fallback"
+    result = ask("Show laptops under 10k")
+    assert result["tool_calls"] == [{"name": "search_inventory"}]
+    assert len(tool_results) == 1
+    assert result["response"] == (final_reply if final_outcome == "reply" else tool_results[0])
+    history = client.get("/api/chat/history?user_id=conversation", headers=SESSION).json()["messages"]
+    assert history[-1]["content"] == result["response"]
+    phones = ask("Show phones")
+    assert phones["response_source"] == "live_inventory"
+    assert phones["tool_calls"] == [{"name": "search_inventory"}]
+    assert len(tool_results) == 1
     assert not cart_manager.get_cart("conversation")["items"]
+
+
+@pytest.mark.parametrize("model_outcome", ["declined", "invalid", "unavailable", "extra_filters"])
+def test_list_laptops_uses_exact_category_when_model_lookup_needs_recovery(monkeypatch, model_outcome):
+    monkeypatch.setattr("backend.shop_dialogue.AI_ENABLED", True)
+    products = inventory_manager.get_all_products()
+    laptops = {row["PRODUCT_NAME"] for row in products if row["PRODUCT_TYPE"] == "Laptops"}
+    accessories = {row["PRODUCT_NAME"] for row in products if row["PRODUCT_TYPE"] == "Accessories"}
+    assert laptops and accessories
+
+    async def completion(*, messages, tools=None, **kwargs):
+        last = messages[-1]
+        if last["role"] == "tool":
+            assert model_outcome == "extra_filters"
+            assert messages[-2]["tool_calls"][0]["function"]["arguments"] == {"product_type": "Laptops"}
+            msg = SimpleNamespace(tool_calls=[], content="Here are the laptops:\n" + last["content"])
+        else:
+            assert {tool["function"]["name"] for tool in tools} == {"search_inventory"}
+            if model_outcome == "unavailable":
+                raise TimeoutError("Model selection timed out")
+            calls = []
+            if model_outcome in {"invalid", "extra_filters"}:
+                args = '{"in_stock_only":"yes"}' if model_outcome == "invalid" else '{"product_type":"Accessories","query":"only"}'
+                calls.append(SimpleNamespace(function=SimpleNamespace(name="search_inventory", arguments=args)))
+            msg = SimpleNamespace(tool_calls=calls, content="I cannot list those products.")
+        return SimpleNamespace(choices=[SimpleNamespace(message=msg)])
+
+    monkeypatch.setattr(main.commerce_agent, "_call_llm_with_fallback", completion)
+    for prompt in ("list all the laptops only", "list all the laptops"):
+        result = ask(prompt)
+        assert result["response_source"] == "live_inventory"
+        assert result["tool_calls"] == [{"name": "search_inventory"}]
+        assert any(name in result["response"] for name in laptops)
+        assert not any(name in result["response"] for name in accessories)
+        if model_outcome == "extra_filters":
+            assert result["response"].startswith("Here are the laptops:\n")
 
 
 def test_new_browser_session_has_no_customer_history():
