@@ -20,7 +20,7 @@ from backend import access, database, ap2_checkout
 from backend.guardrails import public_order
 from backend import chat_sessions
 from backend.async_store import AsyncJSONStore
-from backend.config import data_file
+from backend.config import data_file, env_bool
 from backend.reservations import active, holds
 from backend.operations import router as operations_router, consume, fleet_status, external, controls, sync_controls, delivery_lock
 from backend.settlement import router as settlement_router, refunds
@@ -41,8 +41,8 @@ from backend.admin_agents import (
     refund_manager_agent
 )
 from backend.background_workers import background_worker
-from backend.ollama_loader import ensure_ollama_ready, unload_model_from_vram
-from backend.llm_runtime import gpu_status, configured_model
+from backend.ollama_loader import configured_device, ensure_ollama_ready, unload_model
+from backend.llm_runtime import model_status, configured_model
 from backend.agent_tasks import task_manager
 from backend.observability import observability_manager
 from backend.policy_engine import validate_policy
@@ -74,12 +74,14 @@ async def lifespan(app: FastAPI):
         os.environ["AI_RUNTIME_AVAILABLE"] = str(app.state.ai_ready).lower()
     app.state.runtime_error = None
     if AI_ENABLED and not app.state.ai_ready:
-        app.state.runtime_error = f"Configured model {configured_model()} is not fully GPU-resident. Agent inference is blocked."
+        app.state.runtime_error = f"Could not verify {configured_model()} for {configured_device().upper()}-only inference."
+        if env_bool("NOVA_REQUIRE_AI_READY"):
+            raise RuntimeError(app.state.runtime_error)
     if not external() and BACKGROUND_AGENTS_ENABLED:
         background_worker.start()
     if app.state.runtime_error:
         from backend.admin_agents import log_agent_action
-        log_agent_action("Nova Runtime", "GPU readiness blocked", app.state.runtime_error)
+        log_agent_action("Nova Runtime", "Model readiness blocked", app.state.runtime_error)
     if database.ENABLED and not external():
         app.state.manual_tasks.add(asyncio.create_task(consume()))
     app.state.manual_tasks.add(asyncio.create_task(chat_sessions.expire_idle_customer_sessions()))
@@ -93,7 +95,7 @@ async def lifespan(app: FastAPI):
         if background_worker._task:
             await asyncio.gather(background_worker._task, *background_worker._cycles.values(), return_exceptions=True)
         if AI_ENABLED:
-            await asyncio.to_thread(unload_model_from_vram, configured_model())
+            await asyncio.to_thread(unload_model, configured_model())
 
 app = FastAPI(title="Nova: Agentic AI Store", version="1.0.0", lifespan=lifespan)
 app.state.manual_tasks = set()
@@ -115,9 +117,11 @@ app.include_router(settlement_router)
 
 @app.get("/api/health")
 def health():
-    gpu = gpu_status() if AI_ENABLED else {"model": configured_model(), "gpu_resident": False, "processor": "Disabled"}
-    return {"status": "ok" if not AI_ENABLED or gpu["gpu_resident"] else "degraded", "name": "Nova",
-            "payment_mode": PAYMENT_MODE, "razorpay_test": RAZORPAY_TEST, "access_mode": "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": gpu["gpu_resident"],
+    gpu = model_status() if AI_ENABLED else {
+        "model": configured_model(), "ready": False, "gpu_resident": False, "processor": "Disabled"
+    }
+    return {"status": "ok" if not AI_ENABLED or gpu["ready"] else "degraded", "name": "Nova",
+            "payment_mode": PAYMENT_MODE, "razorpay_test": RAZORPAY_TEST, "access_mode": "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": gpu["ready"],
             "background_agents_enabled": background_worker._running, "gpu": gpu,
             "store_reset_available": access.store_reset_available(),
             "runtime_error": getattr(app.state, "runtime_error", None),
@@ -136,7 +140,7 @@ async def retry_runtime():
     ready = await asyncio.to_thread(ensure_ollama_ready, configured_model())
     app.state.ai_ready = ready
     os.environ["AI_RUNTIME_AVAILABLE"] = str(ready).lower()
-    app.state.runtime_error = None if ready else "GPU readiness failed. Check the configured local model and available VRAM."
+    app.state.runtime_error = None if ready else f"Could not verify {configured_model()} for {configured_device().upper()}-only inference."
     if ready and BACKGROUND_AGENTS_ENABLED and not external():
         background_worker.start()
     return {"success": ready, **health()}
@@ -144,12 +148,10 @@ async def retry_runtime():
 # Paths
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 STATIC_DIR = os.path.join(BASE_DIR, "static")
-FRONTEND_DIR = os.path.join(BASE_DIR, "frontend")
 
 # Ensure static folders exist
 os.makedirs(STATIC_DIR, exist_ok=True)
 os.makedirs(os.path.join(STATIC_DIR, "images"), exist_ok=True)
-os.makedirs(FRONTEND_DIR, exist_ok=True)
 
 # The frontend runs separately on port 5173. Only product/office assets are hosted here.
 OFFICE_STATIC_DIR = os.path.join(BASE_DIR, "agents_office", "app", "static", "office")

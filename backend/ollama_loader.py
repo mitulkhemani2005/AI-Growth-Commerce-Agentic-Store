@@ -5,20 +5,28 @@ import subprocess
 import urllib.request
 import urllib.error
 from typing import Optional, Dict, Any, List
+from urllib.parse import urlparse
 
-# ── GPU-only loading enforcement ──────────────────────────────────────────────
-# Set these BEFORE any Ollama daemon is spawned so every process inherits them.
-# OLLAMA_NUM_GPU=-1   → offload every single layer to GPU; never spill to RAM
-# OLLAMA_GPU_OVERHEAD=0 → remove the system-RAM safety buffer Ollama reserves
-# OLLAMA_MAX_LOADED_MODELS=1 → only one model in memory at a time (no RAM overflow)
-# The server, rather than individual requests, owns model residency.  Do not
-# configure a made-up GPU layer count here: Ollama's scheduler will place a
-# model entirely on the GPU only when it actually fits.  We verify that fact
-# below and refuse to start the agents otherwise.
+# Defaults inherited if Nova starts a local Ollama daemon.
 os.environ.setdefault("OLLAMA_MAX_LOADED_MODELS", "1")
 os.environ.setdefault("OLLAMA_NUM_PARALLEL", "1")
 os.environ.setdefault("OLLAMA_MAX_QUEUE", "32")
-# ─────────────────────────────────────────────────────────────────────────────
+
+LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
+
+
+def configured_device() -> str:
+    device = os.getenv("OLLAMA_DEVICE", "gpu").strip().lower()
+    if device not in {"cpu", "gpu"}:
+        raise RuntimeError("OLLAMA_DEVICE must be cpu or gpu.")
+    return device
+
+
+def model_options() -> dict[str, int]:
+    options = {"num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "4096"))}
+    if configured_device() == "cpu":
+        options["num_gpu"] = 0
+    return options
 
 def get_ollama_models_dir() -> Optional[str]:
     """Retrieves the configured OLLAMA_MODELS directory, checking process and Windows registry/user env."""
@@ -55,14 +63,12 @@ def get_ollama_models_dir() -> Optional[str]:
 
 def get_base_host() -> str:
     """Returns the base HTTP URL for Ollama (default http://127.0.0.1:11434)."""
-    url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434")
-    # Strip /v1 if present for native Ollama API calls
-    if url.endswith("/v1"):
-        url = url[:-3]
-    from urllib.parse import urlparse
+    url = os.getenv("OLLAMA_BASE_URL", "http://127.0.0.1:11434").rstrip("/").removesuffix("/v1")
     parsed = urlparse(url)
-    if parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost", "::1"} or parsed.username:
-        raise RuntimeError("Only a loopback Ollama endpoint is permitted.")
+    loopback = parsed.scheme in {"http", "https"} and parsed.hostname in LOOPBACK_HOSTS
+    compose = url == "http://ollama:11434" and configured_device() == "cpu"
+    if not (loopback or compose) or parsed.username is not None or parsed.path or parsed.query or parsed.fragment:
+        raise RuntimeError("Only loopback or the private CPU-mode Docker service ollama:11434 is permitted.")
     return url.rstrip("/").replace("http://localhost", "http://127.0.0.1")
 
 
@@ -81,13 +87,14 @@ def start_ollama_daemon() -> bool:
     """Attempts to start ollama serve in the background if not currently running."""
     if is_ollama_running():
         return True
+    if urlparse(get_base_host()).hostname not in LOOPBACK_HOSTS:
+        return False
     
     models_dir = get_ollama_models_dir()
     env = os.environ.copy()
     if models_dir:
         env["OLLAMA_MODELS"] = models_dir
-    # Force all model layers onto GPU — prevents Ollama from spilling into system RAM
-    env["OLLAMA_NUM_GPU"] = "-1"
+    env["OLLAMA_NUM_GPU"] = "0" if configured_device() == "cpu" else "-1"
     env["OLLAMA_GPU_OVERHEAD"] = "0"
     env["OLLAMA_MAX_LOADED_MODELS"] = "1"
 
@@ -146,35 +153,34 @@ def get_running_vram_models(host: Optional[str] = None) -> List[Dict[str, Any]]:
         return []
 
 
-def model_is_fully_gpu_resident(model_name: str, host: Optional[str] = None) -> bool:
-    """Return true only when Ollama reports all model weights in VRAM."""
+def get_loaded_model(model_name: str, host: Optional[str] = None) -> Dict[str, Any]:
     normalized = model_name if ":" in model_name else f"{model_name}:latest"
-    for running in get_running_vram_models(host):
-        name = running.get("name") or running.get("model") or ""
-        if name == normalized:
-            size = int(running.get("size") or 0)
-            return size > 0 and int(running.get("size_vram") or 0) >= size
-    return False
+    return next((item for item in get_running_vram_models(host)
+                 if (item.get("name") or item.get("model")) == normalized), {})
 
 
-def preload_model_in_vram(model_name: str, host: Optional[str] = None) -> bool:
-    """
-    Sends a warm-up/preload request to Ollama with keep_alive=-1 to load the model
-    into GPU VRAM immediately and pin it permanently.
-    """
-    # Resolve host default here so the URL is never built with None
+def model_uses_device(loaded: Dict[str, Any], device: str) -> bool:
+    size = int(loaded.get("size") or 0)
+    vram = loaded.get("size_vram")
+    return size > 0 and vram is not None and (int(vram) == 0 if device == "cpu" else int(vram) >= size)
+
+
+def model_is_ready(model_name: str, host: Optional[str] = None) -> bool:
+    return model_uses_device(get_loaded_model(model_name, host), configured_device())
+
+
+def preload_model(model_name: str, host: Optional[str] = None) -> bool:
+    """Warm up the exact model and verify its placement through /api/ps."""
     host = host or get_base_host()
-    ctx_len = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
+    device = configured_device()
     payload = {
         "model": model_name,
         "keep_alive": -1,  # Keeps model resident for the process lifetime
-        "options": {
-            "num_ctx": ctx_len
-        },
+        "options": model_options(),
         "stream": False,
     }
     try:
-        print(f"[Ollama Loader] Preloading '{model_name}' into GPU VRAM (keep_alive: Forever)...", flush=True)
+        print(f"[Ollama Loader] Preloading '{model_name}' on {device.upper()}...", flush=True)
         req = urllib.request.Request(
             f"{host}/api/generate",
             data=json.dumps(payload).encode("utf-8"),
@@ -182,13 +188,11 @@ def preload_model_in_vram(model_name: str, host: Optional[str] = None) -> bool:
         )
         with urllib.request.urlopen(req, timeout=60) as resp:
             if resp.status == 200:
-                # A request succeeding is not evidence of GPU-only inference.
-                # Ollama reports the authoritative model/VRAM sizes via /api/ps.
-                if model_is_fully_gpu_resident(model_name, host):
-                    print(f"[Ollama] {model_name}: 100% GPU verified.", flush=True)
+                if model_is_ready(model_name, host):
+                    print(f"[Ollama] {model_name}: 100% {device.upper()} verified.", flush=True)
                     return True
-                unload_model_from_vram(model_name, host)
-                print(f"[Ollama] {model_name}: GPU residency could not be verified; CPU/RAM fallback blocked.", flush=True)
+                unload_model(model_name, host)
+                print(f"[Ollama] {model_name}: CPU/GPU placement did not match {device.upper()} mode.", flush=True)
                 return False
     except urllib.error.HTTPError as e:
         print(f"[Ollama Loader Warning] Preload request returned HTTP {e.code}: {e.reason}", flush=True)
@@ -198,35 +202,23 @@ def preload_model_in_vram(model_name: str, host: Optional[str] = None) -> bool:
 
 
 def ensure_ollama_ready(preferred_model: Optional[str] = None) -> bool:
-    """
-    Main entrypoint called during application startup:
-    1. Ensures Ollama daemon is active.
-    2. Identifies the primary model to use.
-    3. Preloads the model into GPU VRAM with permanent keep-alive.
-    """
-    # 1. Ensure daemon is up
-    if not is_ollama_running():
-        if not start_ollama_daemon():
-            print("\n" + "=" * 60, flush=True)
-            print("  [WARNING] Ollama server is NOT running at http://127.0.0.1:11434", flush=True)
-            print("  Please open a terminal and run:", flush=True)
-            print("    ollama serve", flush=True)
-            print("=" * 60 + "\n", flush=True)
-            return False
+    """Start or connect to Ollama and verify the configured local model."""
+    configured_device()
+    if not is_ollama_running() and not start_ollama_daemon():
+        print(f"[Ollama] Server is unavailable at {get_base_host()}.", flush=True)
+        return False
 
     target = preferred_model or os.getenv("OLLAMA_MODEL", "qwen3:0.6b")
     normalized = target if ":" in target else f"{target}:latest"
     if normalized not in get_available_models() or "cloud" in normalized.lower():
         print(f"[Ollama] Configured local model '{normalized}' is not installed. No alternate model will be loaded.", flush=True)
         return False
-    if model_is_fully_gpu_resident(normalized):
-        return True
-    return preload_model_in_vram(normalized)
+    return model_is_ready(normalized) or preload_model(normalized)
 
 
-def unload_model_from_vram(model_name: str, host: Optional[str] = None) -> bool:
+def unload_model(model_name: str, host: Optional[str] = None) -> bool:
     """
-    Sends an unload request to Ollama with keep_alive=0 to immediately release GPU VRAM.
+    Sends an unload request to Ollama with keep_alive=0 to release model memory.
     """
     host = host or get_base_host()
     payload = {
@@ -262,7 +254,7 @@ def unload_all_models_from_vram(host: Optional[str] = None) -> None:
         for m in running:
             name = m.get("name") or m.get("model")
             if name:
-                unload_model_from_vram(name, host)
+                unload_model(name, host)
 
         time.sleep(0.1)
         remaining = get_running_vram_models(host)
@@ -272,7 +264,7 @@ def unload_all_models_from_vram(host: Optional[str] = None) -> None:
             for rem in remaining:
                 r_name = rem.get("name") or rem.get("model")
                 if r_name:
-                    unload_model_from_vram(r_name, host)
+                    unload_model(r_name, host)
     except BaseException:
         pass
 

@@ -14,7 +14,7 @@ from backend.async_store import AsyncJSONStore
 from backend.background_workers import background_worker
 from backend.config import data_file, PAYMENT_MODE, RAZORPAY_TEST, AI_ENABLED
 from backend.guardrails import totals
-from backend.llm_runtime import configured_model, gpu_status
+from backend.llm_runtime import configured_model, model_status
 from backend.order_manager import order_manager
 from backend.inventory_manager import inventory_manager
 from backend.reservations import active
@@ -50,7 +50,7 @@ def ready():
             database.execute("SELECT 1")
     if external() and time.time() - state.get().get("heartbeat", 0) > 20:
         raise HTTPException(503, "Worker heartbeat is stale.")
-    if AI_ENABLED and not gpu_status().get("gpu_resident"):
+    if AI_ENABLED and not model_status()["ready"]:
         raise HTTPException(503, "Local model unavailable.")
     return {"ready": True, "storage": database.engine()}
 
@@ -73,7 +73,7 @@ def system_overview(days: int = 7):
     for p in products:
         stock[p.get("PRODUCT_TYPE", "Other")] += int(p["STOCK_REMAINING"])
     fleet = fleet_status()
-    gpu = gpu_status() if AI_ENABLED else {}
+    gpu = model_status() if AI_ENABLED else {}
     inference = gpu.get("inference", {})
     return {"timestamp": now.isoformat(), "model": configured_model(), "payment_mode": PAYMENT_MODE,
             "engine": database.engine(), "worker": "external" if external() else "embedded",

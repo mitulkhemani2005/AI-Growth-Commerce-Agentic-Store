@@ -1,5 +1,7 @@
+import json
 import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
@@ -9,29 +11,34 @@ from backend.admin_agents import log_agent_action, get_agent_logs
 
 
 def test_gpu_model_matching_never_accepts_another_parameter_size(monkeypatch):
+    monkeypatch.setenv("OLLAMA_DEVICE", "gpu")
     monkeypatch.setattr(ollama_loader, "get_running_vram_models", lambda host=None: [
         {"name": "qwen2.5:0.5b", "size": 500, "size_vram": 500}
     ])
-    assert ollama_loader.model_is_fully_gpu_resident("qwen2.5:0.5b")
-    assert not ollama_loader.model_is_fully_gpu_resident("qwen2.5:7b")
+    assert ollama_loader.model_is_ready("qwen2.5:0.5b")
+    assert not ollama_loader.model_is_ready("qwen2.5:7b")
 
 
 @pytest.mark.parametrize("vram", [0, 499])
 def test_partial_or_cpu_model_is_not_ready(monkeypatch, vram):
+    monkeypatch.setenv("OLLAMA_DEVICE", "gpu")
     monkeypatch.setattr(ollama_loader, "get_running_vram_models", lambda host=None: [
         {"name": "qwen2.5:0.5b", "size": 500, "size_vram": vram}
     ])
-    assert not ollama_loader.model_is_fully_gpu_resident("qwen2.5:0.5b")
+    assert not ollama_loader.model_is_ready("qwen2.5:0.5b")
 
 
-def test_missing_configured_model_does_not_load_an_alternative(monkeypatch):
+@pytest.mark.parametrize("device", ["gpu", "cpu"])
+def test_missing_configured_model_does_not_load_an_alternative(monkeypatch, device):
+    monkeypatch.setenv("OLLAMA_DEVICE", device)
     monkeypatch.setattr(ollama_loader, "is_ollama_running", lambda: True)
     monkeypatch.setattr(ollama_loader, "get_available_models", lambda: ["qwen2.5:0.5b"])
-    monkeypatch.setattr(ollama_loader, "preload_model_in_vram", lambda *_: pytest.fail("Unexpected model load"))
+    monkeypatch.setattr(ollama_loader, "preload_model", lambda *_: pytest.fail("Unexpected model load"))
     assert not ollama_loader.ensure_ollama_ready("qwen2.5:7b")
 
 
 def test_unverified_preload_is_rejected_and_unloaded(monkeypatch):
+    monkeypatch.setenv("OLLAMA_DEVICE", "gpu")
     class Response:
         status = 200
 
@@ -44,19 +51,56 @@ def test_unverified_preload_is_rejected_and_unloaded(monkeypatch):
     unloaded = []
     monkeypatch.setattr(ollama_loader.urllib.request, "urlopen", lambda *a, **kw: Response())
     monkeypatch.setattr(ollama_loader, "get_running_vram_models", lambda host=None: [])
-    monkeypatch.setattr(ollama_loader, "unload_model_from_vram", lambda name, host: unloaded.append(name))
-    assert not ollama_loader.preload_model_in_vram("qwen2.5:0.5b")
+    monkeypatch.setattr(ollama_loader, "unload_model", lambda name, host: unloaded.append(name))
+    assert not ollama_loader.preload_model("qwen2.5:0.5b")
     assert unloaded == ["qwen2.5:0.5b"]
 
 
 def test_cpu_residency_prevents_an_inference_request(monkeypatch):
     from backend import llm_runtime
+    monkeypatch.setenv("OLLAMA_DEVICE", "gpu")
     monkeypatch.setattr(llm_runtime, "configured_model", lambda: "test:local")
-    monkeypatch.setattr(llm_runtime, "model_is_fully_gpu_resident", lambda model: False)
+    monkeypatch.setattr(llm_runtime, "model_is_ready", lambda model: False)
     monkeypatch.setattr(llm_runtime, "ensure_ollama_ready", lambda model: False)
     monkeypatch.setattr(llm_runtime.httpx, "Client", lambda **kw: pytest.fail("CPU model must not receive inference"))
     with pytest.raises(RuntimeError, match="CPU/RAM inference is blocked"):
         llm_runtime.complete_chat(model="test:local", messages=[])
+
+
+@pytest.mark.parametrize("returned_model", ["qwen3:0.6b", "qwen3:8b"])
+def test_cpu_inference_requires_the_exact_model(monkeypatch, returned_model):
+    from backend import llm_runtime, main, operations
+
+    model = "qwen3:0.6b"
+    monkeypatch.setenv("OLLAMA_DEVICE", "cpu")
+    monkeypatch.setenv("OLLAMA_MODEL", model)
+    monkeypatch.setenv("OLLAMA_NUM_CTX", "2048")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama:11434/v1")
+    monkeypatch.setattr(main, "AI_ENABLED", True)
+    monkeypatch.setattr(operations, "AI_ENABLED", True)
+    monkeypatch.setattr(ollama_loader, "get_running_vram_models", lambda host=None: [
+        {"name": model, "size": 500, "size_vram": 0, "context_length": 2048}
+    ])
+
+    def respond(request):
+        assert str(request.url) == "http://ollama:11434/api/chat"
+        payload = json.loads(request.content)
+        assert payload["model"] == model
+        assert payload["options"]["num_gpu"] == 0
+        assert payload["options"]["num_ctx"] == 2048
+        return httpx.Response(200, json={"model": returned_model, "message": {"role": "assistant", "content": "Hi"}})
+
+    client_type = httpx.Client
+    monkeypatch.setattr(llm_runtime.httpx, "Client", lambda **kw: client_type(transport=httpx.MockTransport(respond), **kw))
+    health = main.health()
+    assert health["ai_ready"] and health["gpu"]["processor"] == "100% CPU"
+    assert not health["gpu"]["gpu_resident"]
+    assert operations.ready()["ready"]
+    if returned_model == model:
+        assert llm_runtime.complete_chat(model=model, messages=[]).model == model
+    else:
+        with pytest.raises(RuntimeError, match="Unexpected model"):
+            llm_runtime.complete_chat(model=model, messages=[])
 
 
 def test_manual_run_is_scheduled_on_the_application_event_loop(monkeypatch):

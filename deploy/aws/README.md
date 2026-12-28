@@ -6,7 +6,7 @@
 
 This is a **CPU experiment**, with no GPU. AWS currently lists `t4g.small` as Free Tier eligible for the credit-based plan. New Free plan accounts receive credits and the plan lasts at most six months or until credits run out. Eligibility and remaining credits depend on your account. Check the AWS console and pricing before launch. EC2, EBS, public IPv4 and data transfer can consume credits or incur charges on a paid plan. The template uses standard CPU credits to avoid surplus CPU charges. It does not automatically shut down or guarantee a zero bill. Set billing alerts and delete the stack when finished. Billing alerts are not spending caps.
 
-The small instance can be slow and may run out of memory under load. Run one request at a time. Nova currently requires a GPU-resident model, so its existing inference path will reject this CPU server even through a tunnel. Connecting Nova requires an explicit CPU-capable provider or opt-in CPU mode and corresponding readiness/dashboard changes.
+The small instance can be slow and may run out of memory under load. Run one request at a time. To use this server through the loopback tunnel with Nova, set `OLLAMA_DEVICE=cpu`, `OLLAMA_BASE_URL=http://127.0.0.1:11435/v1`, `OLLAMA_NUM_CTX=2048` and `OLLAMA_MODEL` to the exact installed tag.
 
 ## Launch in the AWS console
 

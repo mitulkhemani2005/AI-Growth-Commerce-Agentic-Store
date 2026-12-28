@@ -1,4 +1,4 @@
-"""One bounded GPU lane with an admission deadline and FIFO within priority."""
+"""One bounded inference lane with an admission deadline and FIFO within priority."""
 from contextlib import contextmanager
 from itertools import count
 import os
