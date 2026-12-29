@@ -1,8 +1,12 @@
 """HTTP access boundary shared by the store and Office. Local demos are loopback-only."""
 from collections import deque
+from functools import lru_cache
 import hmac
 import json
 import os
+from pathlib import Path
+import socket
+import struct
 import threading
 import time
 import uuid
@@ -88,14 +92,31 @@ def denied(status, detail):
     return JSONResponse({"detail": detail}, status_code=status)
 
 
+@lru_cache(maxsize=1)
+def docker_gateway():
+    """Find the peer used by Docker's loopback-published port on Linux containers."""
+    try:
+        routes = Path("/proc/net/route").read_text(encoding="ascii").splitlines()[1:]
+        for route in routes:
+            interface, destination, gateway, flags, *_ = route.split()
+            if interface != "lo" and destination == "00000000" and int(flags, 16) & 0x2:
+                return socket.inet_ntoa(struct.pack("=I", int(gateway, 16)))
+    except (OSError, ValueError, struct.error):
+        return None
+    return None
+
+
 async def protect(request, call_next):
     path = request.url.path.rstrip("/")
     if request.method == "OPTIONS" or not path.startswith("/api/"):
         return await call_next(request)
     ip = request.client.host if request.client else ""
     strict = secured()
-    if not strict and (ip not in LOCAL or (request.url.hostname not in LOCAL and not (ip == "testclient" and request.url.hostname == "testserver"))):
-        return denied(403, "Local demo accepts loopback connections only.")
+    if not strict:
+        local_peer = ip in LOCAL or (os.getenv("NOVA_DOCKER_LOOPBACK") == "true" and ip == docker_gateway())
+        local_host = request.url.hostname in LOCAL or (ip == "testclient" and request.url.hostname == "testserver")
+        if not local_peer or not local_host:
+            return denied(403, "Local demo accepts loopback connections only.")
     if not strict and request.headers.get("origin"):
         if urlparse(request.headers["origin"]).hostname not in LOCAL:
             return denied(403, "Untrusted origin.")

@@ -5,10 +5,23 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
-from backend import guardrails, inference_queue, ollama_loader
+from backend import access, guardrails, inference_queue, ollama_loader
 from backend.agent import commerce_agent
 
 client = TestClient(app)
+
+
+@pytest.mark.parametrize(("peer", "host", "enabled", "expected"), [
+    ("172.19.0.1", "127.0.0.1:8000", "true", 200),
+    ("172.19.0.2", "127.0.0.1:8000", "true", 403),
+    ("172.19.0.1", "other.example", "true", 403),
+    ("172.19.0.1", "127.0.0.1:8000", "false", 403),
+])
+def test_docker_loopback_accepts_only_the_gateway_and_a_local_host(monkeypatch, peer, host, enabled, expected):
+    monkeypatch.setenv("NOVA_DOCKER_LOOPBACK", enabled)
+    monkeypatch.setattr(access, "docker_gateway", lambda: "172.19.0.1")
+    docker_client = TestClient(app, client=(peer, 4000))
+    assert docker_client.get("/api/live", headers={"Host": host}).status_code == expected
 
 
 def test_scope_and_public_snapshot(monkeypatch):

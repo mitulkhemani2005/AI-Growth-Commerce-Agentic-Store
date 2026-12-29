@@ -1,0 +1,45 @@
+# Backend-only deployment for Coolify and an existing Ollama service.
+services:
+  api:
+    build:
+      context: .
+      target: ${NOVA_DOCKER_API_TARGET:-api}
+    expose:
+      - "8000"
+    networks:
+      - default
+      - shared-ai
+    environment:
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      NOVA_OLLAMA_EXTERNAL: "true"
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:0.6b}
+      OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
+      AI_ENABLED: ${AI_ENABLED:-true}
+      BACKGROUND_AGENTS_ENABLED: ${BACKGROUND_AGENTS_ENABLED:-true}
+      BUYER_SIMULATION_ENABLED: ${BUYER_SIMULATION_ENABLED:-false}
+      NOVA_WORKER_MODE: embedded
+      NOVA_STORAGE: sql
+      NOVA_DATABASE_URL: ${NOVA_DATABASE_URL:-}
+      NOVA_ACCESS_MODE: ${NOVA_ACCESS_MODE:-server}
+      NOVA_ADMIN_TOKEN: ${NOVA_ADMIN_TOKEN:-}
+      NOVA_CUSTOMER_TOKENS: ${NOVA_CUSTOMER_TOKENS:-}
+      NOVA_TRUSTED_PROXY_IPS: ${NOVA_TRUSTED_PROXY_IPS:-127.0.0.1}
+      PAYMENT_MODE: ${PAYMENT_MODE:-demo}
+      RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
+      RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
+      RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
+      FRONTEND_URL: ${FRONTEND_URL:-https://ai-growth-commerce-agentic-store.vercel.app}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
+    init: true
+    restart: unless-stopped
+    stop_grace_period: 75s
+    volumes:
+      - nova-data:/app/.runtime
+
+networks:
+  shared-ai:
+    external: true
+    name: shared-ai
+
+volumes:
+  nova-data:

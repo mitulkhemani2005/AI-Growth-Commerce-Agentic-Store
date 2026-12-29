@@ -3,10 +3,7 @@ services:
     environment:
       NOVA_ACCESS_MODE: ${NOVA_ACCESS_MODE:-local}
       NOVA_BIND_IP: ${NOVA_BIND_IP:-127.0.0.1}
-      NOVA_USE_HOST_OLLAMA: ${NOVA_USE_HOST_OLLAMA:-true}
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
       FRONTEND_URL: ${FRONTEND_URL:-http://127.0.0.1:${NOVA_FRONTEND_PORT:-8080}}
-      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     # Web shares the API namespace in this optional local deployment.
     ports:
       - target: 8080

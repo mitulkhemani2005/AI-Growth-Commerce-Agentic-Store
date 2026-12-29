@@ -3,14 +3,17 @@ services:
     build:
       context: .
       target: ${NOVA_DOCKER_API_TARGET:-api}
-    expose:
-      - "8000"
-    networks:
-      - default
-      - shared-ai
+    ports:
+      - target: 8000
+        published: "${NOVA_API_PORT:-8000}"
+        host_ip: 127.0.0.1
+    depends_on:
+      ollama-model:
+        condition: service_completed_successfully
     environment:
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      OLLAMA_BASE_URL: http://ollama:11434
       NOVA_OLLAMA_EXTERNAL: "true"
+      NOVA_DOCKER_LOOPBACK: "true"
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:0.6b}
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
       AI_ENABLED: ${AI_ENABLED:-true}
@@ -19,7 +22,7 @@ services:
       NOVA_WORKER_MODE: embedded
       NOVA_STORAGE: sql
       NOVA_DATABASE_URL: ${NOVA_DATABASE_URL:-}
-      NOVA_ACCESS_MODE: ${NOVA_ACCESS_MODE:-server}
+      NOVA_ACCESS_MODE: ${NOVA_ACCESS_MODE:-local}
       NOVA_ADMIN_TOKEN: ${NOVA_ADMIN_TOKEN:-}
       NOVA_CUSTOMER_TOKENS: ${NOVA_CUSTOMER_TOKENS:-}
       NOVA_TRUSTED_PROXY_IPS: ${NOVA_TRUSTED_PROXY_IPS:-127.0.0.1}
@@ -27,18 +30,53 @@ services:
       RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
       RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
       RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
-      FRONTEND_URL: ${FRONTEND_URL:-https://ai-growth-commerce-agentic-store.vercel.app}
-      CORS_ORIGINS: ${CORS_ORIGINS:-}
+      FRONTEND_URL: ${FRONTEND_URL:-http://127.0.0.1:5173}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
     init: true
     restart: unless-stopped
     stop_grace_period: 75s
     volumes:
       - nova-data:/app/.runtime
 
-networks:
-  shared-ai:
-    external: true
-    name: shared-ai
+  ollama:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.26}
+    environment:
+      OLLAMA_HOST: 0.0.0.0:11434
+      OLLAMA_NO_CLOUD: "1"
+      OLLAMA_MAX_LOADED_MODELS: "1"
+      OLLAMA_NUM_PARALLEL: "1"
+    volumes:
+      - ollama-models:/root/.ollama
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "OLLAMA_HOST=127.0.0.1:11434 ollama list >/dev/null"]
+      interval: 10s
+      timeout: 5s
+      start_period: 30s
+      start_interval: 2s
+      retries: 3
+
+  ollama-model:
+    image: ${OLLAMA_IMAGE:-ollama/ollama:0.40.26}
+    depends_on:
+      ollama:
+        condition: service_healthy
+    environment:
+      OLLAMA_HOST: http://ollama:11434
+      OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:0.6b}
+      AI_ENABLED: ${AI_ENABLED:-true}
+    entrypoint: ["/bin/sh", "-ec"]
+    command:
+      - |
+        case "$$(printf '%s' "$$AI_ENABLED" | tr '[:upper:]' '[:lower:]')" in
+          true|1|yes|on)
+            if ! ollama show "$$OLLAMA_MODEL" >/dev/null 2>&1; then
+              exec ollama pull "$$OLLAMA_MODEL"
+            fi
+            ;;
+        esac
+    restart: "no"
 
 volumes:
   nova-data:
+  ollama-models:
