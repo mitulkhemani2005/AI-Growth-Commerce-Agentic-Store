@@ -45,7 +45,7 @@ On Windows, legacy JSON writes use atomic replacement and briefly retry file-sha
 
 ### Coolify backend with the Vercel frontend
 
-Use the [Coolify deployment guide](deploy/coolify/README.md) for the protected CPU-only stack with `qwen3:0.6b`, SQLite and demo payments.
+Use the [Coolify deployment guide](COOLIFY_DEPLOYMENT.md) for the protected CPU-only stack with `qwen3:0.6b`, SQLite and demo payments.
 
 ### Vercel frontend with an ngrok backend
 

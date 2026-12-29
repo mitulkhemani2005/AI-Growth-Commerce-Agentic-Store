@@ -11,6 +11,21 @@ from backend.agent import commerce_agent
 client = TestClient(app)
 
 
+@pytest.mark.parametrize(("owner", "customer_tokens"), [
+    ("", ""),
+    ("", '{"user_alex":"' + "c" * 32 + '"}'),
+    ("a" * 32, ""),
+])
+def test_server_startup_requires_runtime_tokens(monkeypatch, owner, customer_tokens):
+    monkeypatch.setenv("NOVA_ACCESS_MODE", "server")
+    monkeypatch.setenv("NOVA_STORAGE", "sql")
+    monkeypatch.setenv("NOVA_ADMIN_TOKEN", owner)
+    monkeypatch.setenv("NOVA_CUSTOMER_TOKENS", customer_tokens)
+    with pytest.raises(RuntimeError, match="Server mode requires distinct owner and customer tokens"):
+        with TestClient(app):
+            pytest.fail("Protected server started without credentials")
+
+
 def test_scope_and_public_snapshot(monkeypatch):
     monkeypatch.setenv("NOVA_ACCESS_MODE", "server")
     monkeypatch.setenv("NOVA_CUSTOMER_TOKENS", json.dumps({"customer": "c" * 32}))

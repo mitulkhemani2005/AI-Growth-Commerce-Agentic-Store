@@ -36,6 +36,7 @@ ENV/
 
 # ---- Environment / Secrets (CRITICAL - never commit real keys) ----
 .env
+.env.deploy
 .tmp_*
 .env.local
 .env.production

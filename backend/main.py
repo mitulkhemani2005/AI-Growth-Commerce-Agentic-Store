@@ -100,7 +100,8 @@ async def lifespan(app: FastAPI):
 app = FastAPI(title="Nova: Agentic AI Store", version="1.0.0", lifespan=lifespan)
 app.state.manual_tasks = set()
 
-# Enable CORS for local development
+# Apply CORS to authentication errors as well as successful API responses.
+app.middleware("http")(access.protect)
 app.add_middleware(
     CORSMiddleware,
     allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()],
@@ -110,7 +111,6 @@ app.add_middleware(
 )
 
 
-app.middleware("http")(access.protect)
 app.include_router(operations_router)
 app.include_router(settlement_router)
 

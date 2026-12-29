@@ -22,10 +22,11 @@ services:
       NOVA_ACCESS_MODE: server
       NOVA_STORAGE: sql
       NOVA_WORKER_MODE: embedded
-      NOVA_ADMIN_TOKEN: ${NOVA_ADMIN_TOKEN:?Set a unique owner token}
-      NOVA_CUSTOMER_TOKENS: ${NOVA_CUSTOMER_TOKENS:?Set a JSON map of customer tokens}
-      FRONTEND_URL: ${FRONTEND_URL:?Set the Vercel HTTPS origin}
-      CORS_ORIGINS: ${FRONTEND_URL:?Set the Vercel HTTPS origin}
+      # FastAPI validates both tokens at startup. Image builds need neither.
+      NOVA_ADMIN_TOKEN: ${NOVA_ADMIN_TOKEN:-}
+      NOVA_CUSTOMER_TOKENS: ${NOVA_CUSTOMER_TOKENS:-}
+      FRONTEND_URL: ${FRONTEND_URL:-https://ai-growth-commerce-agentic-store.vercel.app}
+      CORS_ORIGINS: ${FRONTEND_URL:-https://ai-growth-commerce-agentic-store.vercel.app}
     volumes:
       - nova-runtime:/app/.runtime
     healthcheck:
