@@ -1,10 +1,13 @@
 # syntax=docker/dockerfile:1
 
-FROM node:22-slim AS frontend-build
+FROM node:22-slim AS frontend-dependencies
 WORKDIR /build
 COPY frontend/package.json frontend/package-lock.json ./frontend/
+RUN npm --prefix frontend ci
+
+FROM frontend-dependencies AS frontend-build
 COPY agents_office/frontend/package.json agents_office/frontend/package-lock.json ./agents_office/frontend/
-RUN npm --prefix frontend ci && npm --prefix agents_office/frontend ci
+RUN npm --prefix agents_office/frontend ci
 COPY frontend ./frontend
 COPY agents_office/frontend ./agents_office/frontend
 RUN VITE_API_BASE_URL= npm --prefix frontend run build:all
@@ -32,9 +35,9 @@ CMD ["start-api"]
 FROM api AS api-browser
 USER root
 ENV PLAYWRIGHT_BROWSERS_PATH=/opt/playwright
-COPY --from=frontend-build /usr/local/bin/node /usr/local/bin/node
-COPY --from=frontend-build /build/frontend/node_modules/playwright ./frontend/node_modules/playwright
-COPY --from=frontend-build /build/frontend/node_modules/playwright-core ./frontend/node_modules/playwright-core
+COPY --from=frontend-dependencies /usr/local/bin/node /usr/local/bin/node
+COPY --from=frontend-dependencies /build/frontend/node_modules/playwright ./frontend/node_modules/playwright
+COPY --from=frontend-dependencies /build/frontend/node_modules/playwright-core ./frontend/node_modules/playwright-core
 COPY frontend/scripts/razorpay-test-buyer.mjs ./frontend/scripts/
 RUN node frontend/node_modules/playwright/cli.js install --with-deps --only-shell chromium \
     && rm -rf /var/lib/apt/lists/*

@@ -11,14 +11,13 @@ root = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(root))
 if __name__ == "__main__":
     with tempfile.TemporaryDirectory(prefix="nova-browser-") as path:
-        gateway_test = os.getenv("NOVA_BROWSER_RESET_TEST") == "1"
-        open_access = os.getenv("NOVA_BROWSER_OPEN_ACCESS") == "1"
         deployed = os.getenv("NOVA_BROWSER_DEPLOYMENT") == "1"
-        open_access = open_access or deployed
+        gateway_test = deployed or os.getenv("NOVA_BROWSER_RESET_TEST") == "1"
+        open_access = deployed or os.getenv("NOVA_BROWSER_OPEN_ACCESS") == "1"
         os.environ.update(NOVA_DATA_DIR=path, NOVA_STORAGE="sql", NOVA_DATABASE_URL="",
                           NOVA_ACCESS_MODE="open" if open_access else "local", NOVA_WORKER_MODE="embedded", NOVA_ADMIN_TOKEN="",
                           NOVA_CUSTOMER_TOKENS="{}",
-                          PAYMENT_MODE="razorpay" if open_access else "razorpay_test" if gateway_test else "demo",
+                          PAYMENT_MODE="razorpay_test" if gateway_test else "razorpay" if open_access else "demo",
                           RAZORPAY_KEY_ID="rzp_test_browser_reset" if gateway_test else "",
                           RAZORPAY_KEY_SECRET="disposable-reset-test" if gateway_test else "",
                           RAZORPAY_WEBHOOK_SECRET="", BACKGROUND_AGENTS_ENABLED="false",

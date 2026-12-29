@@ -11,7 +11,8 @@ export default async function handler(request, response) {
   } catch {
     return response.status(400).json({ detail: 'Invalid backend path.' });
   }
-  if (!/^(api|static)\//.test(decoded) || /[\\?#]/.test(decoded) || decoded.split('/').some(part => part === '..' || part === '.')) {
+  const manifest = ['.well-known/agent-catalog.json', '.well-known/ap2-manifest.json'].includes(decoded);
+  if ((!manifest && !/^(api|static)\//.test(decoded)) || /[\\?#]/.test(decoded) || decoded.split('/').some(part => part === '..' || part === '.')) {
     return response.status(400).json({ detail: 'Invalid backend path.' });
   }
 

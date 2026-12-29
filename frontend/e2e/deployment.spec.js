@@ -4,15 +4,13 @@ test('deployed storefront, operations, shoppers and office are reachable', async
   test.skip(process.env.NOVA_BROWSER_DEPLOYMENT !== '1', 'Requires the isolated deployment configuration');
   await page.goto('/');
   await expect(page.locator('.product-add').first()).toBeVisible();
+  await expect(page.locator('.announcement')).toContainText('Razorpay test mode');
+  await expect(page.getByLabel('Customer access token')).toHaveCount(0);
   await page.getByRole('button', { name: 'Operations' }).click();
   await page.getByRole('button', { name: 'AI shoppers' }).click();
-  await expect(page.getByText('Simulated checkout', { exact: true })).toHaveCount(5);
-  const cycle = await request.post('/api/admin/buyers/trigger', { data: { buyer_id: 'buyer_alex' } });
-  expect(cycle.ok()).toBeTruthy();
-  await expect.poll(async () => {
-    const response = await request.get('/api/admin/orders');
-    return (await response.json()).orders.some(order => order.payment_details?.is_synthetic);
-  }, { timeout: 30000 }).toBe(true);
+  await expect(page.getByText('AP2 · Razorpay test', { exact: true })).toHaveCount(5);
+  await expect(page.getByRole('button', { name: 'Reset store data' })).toBeVisible();
+  await expect(page.getByLabel('Owner access token')).toHaveCount(0);
   await page.goto('/system');
   await expect(page.locator('.sys-facts')).toContainText('qwen3:0.6b');
   const errors = [];

@@ -17,6 +17,14 @@
       "destination": "/api/backend?__nova_path=static/:path*"
     },
     {
+      "source": "/.well-known/agent-catalog.json",
+      "destination": "/api/backend?__nova_path=.well-known/agent-catalog.json"
+    },
+    {
+      "source": "/.well-known/ap2-manifest.json",
+      "destination": "/api/backend?__nova_path=.well-known/ap2-manifest.json"
+    },
+    {
       "source": "/(.*)",
       "destination": "/index.html"
     }

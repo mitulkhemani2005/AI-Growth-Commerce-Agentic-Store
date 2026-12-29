@@ -1,11 +1,17 @@
 import {test, expect} from '@playwright/test';
 
+function expectLoopback(baseURL) {
+  const url = new URL(baseURL);
+  expect(url.protocol).toBe('http:');
+  expect(['127.0.0.1', 'localhost', '[::1]']).toContain(url.hostname);
+}
+
 // This creates one real test-mode transaction. Never run it as part of the default demo suite.
 test.use({trace:'off', video:'off', screenshot:'off'});
 test('Nova product order through Razorpay hosted test bank', async ({page, baseURL}) => {
   test.skip(process.env.NOVA_RAZORPAY_E2E !== '1', 'Opt in with a disposable local Razorpay test store');
   test.setTimeout(120000);
-  expect(['http://127.0.0.1:5173','http://localhost:5173']).toContain(baseURL);
+  expectLoopback(baseURL);
   const read = async path => {
     const response = await page.request.get('/api/' + path);
     expect(response.ok()).toBeTruthy();
@@ -74,7 +80,7 @@ test('Nova product order through Razorpay hosted test bank', async ({page, baseU
   expect(receipt.ap2_verified).toBe(true);
   expect(receipt.total_paise).toBe(quote.total_paise);
   await page.getByLabel('View orders').click();
-  await expect(page.getByText(receipt.order_id,{exact:true})).toBeVisible();
+  await expect(page.getByRole('definition').filter({hasText:receipt.order_id})).toBeVisible();
   const [stock, cash, orders, cart, pending] = await Promise.all([
     read('inventory/prod_008'), read('admin/treasury'), read('orders?user_id=user_sarah'),
     read('cart?user_id=user_sarah'), read('payment/pending?user_id=user_sarah')
@@ -92,7 +98,7 @@ test('Nova product order through Razorpay hosted test bank', async ({page, baseU
 test('Buyer worker captures a Razorpay test order without an operator entering checkout', async ({page, baseURL}) => {
   test.skip(process.env.NOVA_RAZORPAY_E2E !== '1', 'Opt in with a disposable local Razorpay test store');
   test.setTimeout(120000);
-  expect(['http://127.0.0.1:5173','http://localhost:5173']).toContain(baseURL);
+  expectLoopback(baseURL);
   const read = async path => {
     const response = await page.request.get('/api/' + path);
     expect(response.ok()).toBeTruthy();

@@ -62,7 +62,7 @@ def check_config():
     if os.getenv("NOVA_ACCESS_MODE", "open") not in {"open", "local", "server"}:
         raise RuntimeError("NOVA_ACCESS_MODE must be open, local or server.")
     if RAZORPAY_TEST and (not os.getenv("RAZORPAY_KEY_ID", "").startswith("rzp_test_") or not os.getenv("RAZORPAY_KEY_SECRET")):
-        raise RuntimeError("Local Razorpay testing requires an rzp_test_ key and a test secret.")
+        raise RuntimeError("Razorpay Test Mode requires RAZORPAY_KEY_ID (rzp_test_...) and RAZORPAY_KEY_SECRET.")
     if os.getenv("NOVA_STORAGE", "sql") not in {"sql", "json"} or os.getenv("NOVA_WORKER_MODE", "embedded") not in {"embedded", "external"}:
         raise RuntimeError("Invalid storage or worker mode.")
     if os.getenv("NOVA_STORAGE") == "json" and (not demo_features() or os.getenv("NOVA_WORKER_MODE") == "external"):
@@ -137,7 +137,7 @@ async def protect(request, call_next):
     if buyer_mode() == "unavailable" and (path.startswith("/api/admin/buyers/") or "/api/admin/agents/buyer_agents" in path):
         return denied(403, "Buyer simulation disabled.")
     if path == "/api/admin/reset-store" and not store_reset_available():
-        return denied(403, "Store reset is available in local demo and Razorpay test mode with the embedded worker.")
+        return denied(403, "Store reset requires demo or Razorpay Test Mode with the embedded worker.")
     if not demo_features() and path in {"/api/admin/treasury/reset", "/api/simulation/failure-test",
                            "/api/payment/ap2-save-token", "/api/payment/agent-autopay",
                            "/api/chat/conversational-checkout"}:

@@ -21,7 +21,7 @@ The `nova-data` and `ollama-models` volumes keep store data and downloaded model
 
 ## Deploy the backend on Coolify
 
-Use `compose.coolify.yaml` for an API-only deployment that connects to your existing Ollama. The FastAPI `api` service listens on container port `8000` and runs the embedded worker. Coolify handles HTTPS, and the Vercel frontend keeps using Nova's existing API and static asset routes. The API image builds without Node. The `nova-data` volume at `/app/.runtime` holds SQLite and the local runtime state. Keep one API instance for that volume and back it up while the service is stopped.
+Use `compose.coolify.yaml` to run the same Razorpay Test Mode workflows as the local setup at `ec3a27d`. FastAPI listens on container port `8000` and runs the embedded worker. The `api-browser` image bundles Node and Playwright Chromium for automated shopper checkout. Coolify handles HTTPS, Vercel serves the frontend, and the API connects to your existing Ollama. The `nova-data` volume at `/app/.runtime` persists SQLite and runtime state. Keep one API instance for that volume and back it up while the service is stopped.
 
 ### Connect the existing Ollama service
 
@@ -49,17 +49,21 @@ For a durable attachment, declare `shared-ai` as an external network in Ollama's
 | `FRONTEND_URL` | `https://ai-growth-commerce-agentic-store.vercel.app` or your exact frontend origin |
 | `CORS_ORIGINS` | Optional comma-separated additional origins |
 | `AI_ENABLED` / `BACKGROUND_AGENTS_ENABLED` | `true` / `true` |
-| `PAYMENT_MODE` | `razorpay` (replace any old `demo` value) |
+| `AGENT_CYCLE_TIMEOUT_SECONDS` | `180`, matching the local setup |
+| `PAYMENT_MODE` | Fixed to `razorpay_test` in the Coolify Compose file |
+| `RAZORPAY_KEY_ID` | Your Razorpay Test Mode key ID beginning with `rzp_test_` |
+| `RAZORPAY_KEY_SECRET` | Matching test secret, stored only in Coolify |
+| `RAZORPAY_WEBHOOK_SECRET` | Optional test webhook secret. If configured, point the test webhook directly to the Coolify API at `/api/payment/webhook`. |
 | `BUYER_SIMULATION_ENABLED` | Fixed to `true` in the Coolify Compose file |
 | `NOVA_DATABASE_URL` | Empty for persistent SQLite, or a reachable PostgreSQL DSN |
 
 The storefront and Operations are on the Vercel frontend at `/` and `/admin`. The architecture explorer is at `/system` and Agent Office is at `/office/`. The backend runs the specialist workers and AI shoppers in the same API container. No separate frontend container is needed on Coolify.
 
-With `BUYER_SIMULATION_ENABLED=true`, the five AI shoppers use simulated payments independently of the storefront's Razorpay configuration. Their orders are marked as synthetic, never charge or refund a gateway payment, and do not credit or debit the treasury. They do change the shared inventory and create orders and reviews, so use a dedicated portfolio store database. Pause their schedule in Operations if needed.
+Visitors and the five AI shoppers use Razorpay's hosted Test Mode checkout. Captured test payments update orders, stock, and the test treasury. Shoppers use the API's container-local address for their browser runner. The container needs outbound HTTPS access to Razorpay. Pause the automatic shopper schedule in Operations if needed.
 
-No access tokens are needed in open mode. Anyone who can reach the API can operate the admin dashboard, change inventory and view customer and order data. Restrict access at your proxy or use server mode before handling real customer data. CORS does not restrict direct API access.
+Open access lets visitors use the admin dashboard, view customer and order data, change inventory, and reset the test store. Use a database dedicated to this public project and enter only test customer information.
 
-To enable checkout, set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET` as server-side secrets. Register the HTTPS webhook at `/api/payment/webhook`. Without credentials, the store remains accessible and checkout is unavailable. Live refunds and other admin actions may affect real funds, so protect the deployment before enabling live keys. If needed, set `NOVA_TRUSTED_PROXY_IPS` to the Coolify proxy's IP and trust only that proxy.
+Set the Razorpay test key and secret before redeploying. Startup validates the test key prefix and requires the matching secret. If you configure `NOVA_TRUSTED_PROXY_IPS`, use the Coolify proxy's IP on the network it shares with the API.
 
 4. In the Vercel project's server-side environment, set `NOVA_BACKEND_URL=https://api.example.com` with your API domain and redeploy Vercel. Use the origin without `/api` or `:8000`.
 5. Deploy in Coolify. In **Persistent Storage**, confirm that the volume for `/app/.runtime` stays attached across redeploys. Coolify reads the Dockerfile check on `/api/live` automatically. `/api/ready` checks storage and AI readiness separately and can return `503` during an Ollama outage while the store API stays available. [Coolify health checks](https://coolify.io/docs/applications/builds/docker-compose#health-checks)
@@ -73,6 +77,7 @@ curl -fsS https://api.example.com/api/ready
 curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/health
 curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/admin/buyers
 curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/v1/office/models
+curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/.well-known/ap2-manifest.json
 ```
 
 `/api/live` returns `alive: true`. Once Ollama is ready, `/api/health` reports `ai_ready: true` and `/api/ready` reports `ready: true`. The Vercel request should return the same JSON health response. On the server, verify Docker DNS and Ollama from the API container without opening a host port:
@@ -81,9 +86,9 @@ curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/v1/office/mode
 docker exec YOUR_NOVA_API_CONTAINER python -c 'from backend.ollama_loader import get_base_host, get_available_models; print(get_base_host(), get_available_models())'
 ```
 
-In the Vercel project, use the `frontend` root, Vite, `npm run build` and output `dist`. Include repository source files outside the root directory in the build so the committed Agent Office assets are available. After deployment, open `/admin`, select **AI shoppers**, and trigger a shopper. Check **Orders & delivery** and the activity stream for the resulting simulated order. Open `/office/` and send a short message to verify streaming through the Vercel proxy. Check `/system` for the architecture explorer.
+In Vercel, use the `frontend` root, Vite, `npm run build` and output `dist`. Include repository source files outside the root directory so the Agent Office assets are available. On the public API, verify that `/api/health` reports `razorpay_test: true` and `payment_configured: true`, and that `/api/admin/buyers` reports `mode: razorpay_test`. In **AI shoppers**, trigger a shopper and check **Orders & delivery** and **Treasury & salaries** for the captured test order. Open `/office/` and send a short message to check streaming. Open `/system` for the architecture explorer.
 
-A fresh Coolify volume starts from the repository catalog. To use your existing local store state, migrate a private database backup to the deployment and verify it before starting workers. Keep local customer and payment data out of Git.
+An existing Coolify volume gets a separate SQLite database at `/app/.runtime/gateway-test/nova.sqlite3` for Razorpay Test Mode. With a dedicated PostgreSQL DSN, point Nova at a separate test database before switching profiles. The test store starts from the repository catalog unless you restore a backup of the local test store. Stop the workers before restoring a backup and keep local customer and payment data out of Git.
 
 To run this API-only configuration outside Coolify, use a private env file with the same runtime settings and run `docker compose --env-file .env.docker -f compose.coolify.yaml up -d --build`. Its `api` service accepts requests from peers on its Docker networks.
 

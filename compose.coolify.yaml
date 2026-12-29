@@ -3,7 +3,7 @@ services:
   api:
     build:
       context: .
-      target: ${NOVA_DOCKER_API_TARGET:-api}
+      target: api-browser
     expose:
       - "8000"
     networks:
@@ -16,13 +16,15 @@ services:
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
       AI_ENABLED: ${AI_ENABLED:-true}
       BACKGROUND_AGENTS_ENABLED: ${BACKGROUND_AGENTS_ENABLED:-true}
+      AGENT_CYCLE_TIMEOUT_SECONDS: ${AGENT_CYCLE_TIMEOUT_SECONDS:-180}
       BUYER_SIMULATION_ENABLED: "true"
       NOVA_WORKER_MODE: embedded
       NOVA_STORAGE: sql
       NOVA_DATABASE_URL: ${NOVA_DATABASE_URL:-}
       NOVA_ACCESS_MODE: open
       NOVA_TRUSTED_PROXY_IPS: ${NOVA_TRUSTED_PROXY_IPS:-127.0.0.1}
-      PAYMENT_MODE: ${PAYMENT_MODE:-razorpay}
+      # Match the local hosted checkout and AI shopper workflow.
+      PAYMENT_MODE: razorpay_test
       RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
       RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
       RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}

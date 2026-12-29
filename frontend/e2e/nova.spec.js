@@ -29,7 +29,7 @@ test('the 3D walkthrough, metrics, and tab navigation work on both layouts', asy
 test('Copilot hands off checkout and the customer confirms a demo order', async ({page}) => {
   test.skip(process.env.NOVA_DISPOSABLE !== '1','Writes only to explicitly disposable demo stores');
   await page.goto('/');
-  await expect(page.locator('.announcement')).toContainText('simulated');
+  await expect(page.locator('.announcement')).toContainText('Simulated payments');
   await page.locator('.product-add:enabled').first().click();
   await expect(page.getByRole('status').filter({hasText:'added to cart'})).toBeVisible();
   await page.locator('.floating-nova-capsule').click();

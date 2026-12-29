@@ -76,6 +76,24 @@ test('proxy preserves binary image responses', async t => {
   assert.deepEqual([...res.body], [...bytes]);
 });
 
+test('proxy serves Nova discovery manifests and rejects unrelated well-known paths', async t => {
+  const paths = ['/.well-known/agent-catalog.json', '/.well-known/ap2-manifest.json'];
+  const fetched = [];
+  t.mock.method(globalThis, 'fetch', async url => {
+    fetched.push(url.pathname);
+    return Response.json({ ok: true });
+  });
+  for (const path of paths) {
+    const res = response();
+    await handler({ url: '/api/backend?__nova_path=' + path.slice(1), method: 'GET', headers: {} }, res);
+    assert.equal(res.code, 200);
+  }
+  const rejected = response();
+  await handler({ url: '/.well-known/other.json', method: 'GET', headers: {} }, rejected);
+  assert.equal(rejected.code, 400);
+  assert.deepEqual(fetched, paths);
+});
+
 test('proxy reports tunnel failures and rejects paths outside API/assets', async t => {
   let called = false;
   t.mock.method(globalThis, 'fetch', async () => { called = true; throw new Error('offline'); });
