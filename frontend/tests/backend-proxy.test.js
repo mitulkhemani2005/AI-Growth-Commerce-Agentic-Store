@@ -37,6 +37,20 @@ test('proxy forwards checkout JSON and backend validation failures', async t => 
   assert.equal(res.code, 422);
 });
 
+test('proxy forwards anonymous demo, chat and idempotency headers', async t => {
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(options.headers['x-nova-demo-session'], 'visitor-id');
+    assert.equal(options.headers['x-nova-chat-session'], 'chat-id');
+    assert.equal(options.headers['idempotency-key'], 'checkout-id');
+    return Response.json({ ok: true });
+  });
+  const res = response();
+  await handler({ url: '/api/payment/create-order', method: 'POST', headers: {
+    'x-nova-demo-session': 'visitor-id', 'x-nova-chat-session': 'chat-id', 'idempotency-key': 'checkout-id',
+  }, body: {} }, res);
+  assert.equal(res.code, 200);
+});
+
 test('proxy preserves binary image responses', async t => {
   const bytes = Uint8Array.of(0, 127, 255);
   t.mock.method(globalThis, 'fetch', async () => new Response(bytes, { headers: { 'content-type': 'image/png' } }));

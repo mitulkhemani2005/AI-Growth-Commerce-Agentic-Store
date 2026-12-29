@@ -1,5 +1,6 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useRef } from 'react';
 import { api } from '../api/client';
+import { useStore } from './StoreContext';
 
 const AdminContext = createContext(null);
 
@@ -7,6 +8,9 @@ const AdminContext = createContext(null);
 const TELEMETRY_INTERVAL_MS = 2000;
 
 export function AdminProvider({ children }) {
+  const { serviceStatus } = useStore();
+  const accessMode = serviceStatus?.access_mode;
+  const publicDemo = accessMode === 'public-demo';
   const [activeTab, changeTab] = useState(() => window.location.hash.slice(1) || 'overview');
   const setActiveTab = useCallback(tab => { window.location.hash = tab; changeTab(tab); },[]);
   useEffect(() => {
@@ -66,6 +70,20 @@ export function AdminProvider({ children }) {
     fullLoadInFlight.current = true;
     setIsLoading(true);
     try {
+      if (publicDemo) {
+        const [ov, rt, logs, orders, inventory] = await Promise.all([
+          api.getAdminOverview(), api.getRuntime(), api.getAdminAgentLogs(80),
+          api.getAdminOrders(), api.getOwnerInventory()
+        ]);
+        setOverview(ov);
+        setRuntime(rt);
+        setAgentsStatus(rt.fleet);
+        setAgentLogs(logs.logs || []);
+        setAdminOrders(orders.orders || []);
+        setOwnerCatalog(inventory.products || []);
+        setConnectionError('');
+        return;
+      }
       // Run all requests in one parallel batch — no serial waterfall
       const failed = [];
       const fallback = name => () => { failed.push(name); return null; };
@@ -98,24 +116,30 @@ export function AdminProvider({ children }) {
       setIsLoading(false);
       fullLoadInFlight.current = false;
     }
-  }, []);
+  }, [publicDemo]);
 
   // ─── Periodic telemetry (fires when tab is visible; skips if in-flight) ─────────
   useEffect(() => {
-    if (window.location.pathname.startsWith('/admin')) loadAllAdminData();
+    if (accessMode && window.location.pathname.startsWith('/admin')) loadAllAdminData();
 
     const interval = setInterval(() => {
       // Only poll when the admin page is visible
-      if (document.visibilityState === 'visible' && window.location.pathname.startsWith('/admin')) {
+      if (accessMode && document.visibilityState === 'visible' && window.location.pathname.startsWith('/admin')) {
         fetchTelemetry();
       }
     }, TELEMETRY_INTERVAL_MS);
     const fullRefresh = setInterval(() => {
-      if (document.visibilityState === 'visible' && window.location.pathname.startsWith('/admin')) loadAllAdminData();
+      if (accessMode && document.visibilityState === 'visible' && window.location.pathname.startsWith('/admin')) loadAllAdminData();
     }, 10000);
 
     return () => { clearInterval(interval); clearInterval(fullRefresh); };
-  }, [loadAllAdminData, fetchTelemetry]);
+  }, [accessMode, loadAllAdminData, fetchTelemetry]);
+
+  useEffect(() => {
+    if (publicDemo && !['overview', 'activity', 'agents', 'inventory', 'orders', 'chat'].includes(activeTab)) {
+      setActiveTab('overview');
+    }
+  }, [publicDemo, activeTab, setActiveTab]);
 
   // ─── Trigger single agent (fire-and-forget; poll after short delay) ──────────────
   const triggerAgent = useCallback(async (agentKey) => {
@@ -146,7 +170,7 @@ export function AdminProvider({ children }) {
 
   return (
     <AdminContext.Provider value={{
-      runtime, connectionError, lastSync,
+      runtime, connectionError, lastSync, publicDemo,
       activeTab,
       setActiveTab,
       ownerCatalog, restockPolicy, setRestockPolicy,

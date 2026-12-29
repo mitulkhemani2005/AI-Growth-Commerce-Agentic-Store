@@ -53,8 +53,8 @@ function MainApp() {
   const { activeTab, loadAllAdminData } = useAdmin();
 
   useEffect(() => {
-    if (currentView === 'admin') loadAllAdminData();
-  }, [currentView, loadAllAdminData]);
+    if (currentView === 'admin' && serviceStatus) loadAllAdminData();
+  }, [currentView, serviceStatus, loadAllAdminData]);
 
   useEffect(() => {
     const onPopState = () => setCurrentView(viewFromPath());

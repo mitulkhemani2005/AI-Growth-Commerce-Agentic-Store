@@ -13,6 +13,18 @@ const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
 const _inFlight = new Map();
 const NOVA_CHAT_SESSION = 'X-Nova-Chat-Session';
 const NOVA_CHAT_KEY = 'novaChatSession:';
+const DEMO_SESSION_KEY = 'novaDemoSession';
+let accessMode = null;
+
+function demoSession() {
+  if (typeof sessionStorage === 'undefined') return null;
+  let id = sessionStorage.getItem(DEMO_SESSION_KEY);
+  if (!id) {
+    id = crypto.randomUUID();
+    sessionStorage.setItem(DEMO_SESSION_KEY, id);
+  }
+  return id;
+}
 
 export const novaChatSessionKey = userId => NOVA_CHAT_KEY + userId;
 
@@ -32,8 +44,9 @@ async function apiRequest(endpoint, options = {}) {
   const method = (options.method || 'GET').toUpperCase();
 
   const owner = endpoint.startsWith('/api/admin') || endpoint.startsWith('/api/v1/office');
-  const token = typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem(owner ? 'novaAdminToken' : 'novaCustomerToken');
-  const cacheKey = JSON.stringify([url, token, options.headers?.[NOVA_CHAT_SESSION]]);
+  const token = endpoint === '/api/health' || !accessMode || accessMode === 'public-demo' || typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem(owner ? 'novaAdminToken' : 'novaCustomerToken');
+  const visitor = accessMode === 'public-demo' ? demoSession() : null;
+  const cacheKey = JSON.stringify([url, token, visitor, options.headers?.[NOVA_CHAT_SESSION]]);
   // Dedup only idempotent GET requests
   if (method === 'GET' && _inFlight.has(cacheKey)) {
     return _inFlight.get(cacheKey);
@@ -46,6 +59,7 @@ async function apiRequest(endpoint, options = {}) {
       'Content-Type': 'application/json',
       ...(token
         ? { Authorization: `Bearer ${token}` } : {}),
+      ...(visitor ? { 'X-Nova-Demo-Session': visitor } : {}),
       ...options.headers
     }
   };
@@ -108,7 +122,11 @@ export const api = {
   pendingCheckout: user => apiRequest('/api/payment/pending?user_id='+encodeURIComponent(user)),
   checkoutStatus: (ref,user) => apiRequest('/api/payment/status/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user)),
   releaseCheckout: (ref,user) => apiRequest('/api/payment/release/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user),{method:'POST'}),
-  getHealth: () => apiRequest('/api/health'),
+  getHealth: async () => {
+    const status = await apiRequest('/api/health');
+    accessMode = status.access_mode;
+    return status;
+  },
   getJobs: () => apiRequest('/api/admin/jobs'),
   retryJob: id => apiRequest('/api/admin/jobs/' + encodeURIComponent(id) + '/retry', {method:'POST'}),
   getRuntime: () => apiRequest('/api/admin/runtime'),

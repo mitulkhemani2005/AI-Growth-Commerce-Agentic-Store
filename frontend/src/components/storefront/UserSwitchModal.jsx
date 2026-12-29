@@ -1,10 +1,10 @@
 import React from 'react';
 import { Users, Check } from 'lucide-react';
-import { useStore, USERS } from '../../context/StoreContext';
+import { useStore } from '../../context/StoreContext';
 import Modal from '../shared/Modal';
 
 export default function UserSwitchModal() {
-  const { currentUser, switchUser, isUserModalOpen, setIsUserModalOpen } = useStore();
+  const { currentUser, profiles, switchUser, isUserModalOpen, setIsUserModalOpen } = useStore();
 
   return (
     <Modal
@@ -15,14 +15,18 @@ export default function UserSwitchModal() {
       maxWidth="440px"
     >
       <div style={{ display: 'flex', flexDirection: 'column', gap: '0.75rem' }}>
-        {USERS.map((user) => {
+        {profiles.map((user) => {
           const isActive = user.id === currentUser.id;
           return (
-            <div
+            <button
+              type="button"
+              aria-pressed={isActive}
               key={user.id}
               onClick={() => switchUser(user)}
               style={{
                 display: 'flex',
+                textAlign: 'left',
+                width: '100%',
                 alignItems: 'center',
                 justifyContent: 'space-between',
                 padding: '0.85rem 1rem',
@@ -33,8 +37,8 @@ export default function UserSwitchModal() {
                 transition: 'all 0.2s ease'
               }}
             >
-              <div style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
-                <div style={{
+              <span style={{ display: 'flex', alignItems: 'center', gap: '0.85rem' }}>
+                <span style={{
                   width: '36px',
                   height: '36px',
                   borderRadius: '50%',
@@ -47,17 +51,17 @@ export default function UserSwitchModal() {
                   fontSize: '0.85rem'
                 }}>
                   {user.initials}
-                </div>
-                <div>
-                  <h5 style={{ color: 'var(--text-primary)', fontSize: '0.9rem', fontWeight: 700 }}>
+                </span>
+                <span>
+                  <span style={{ display: 'block', color: 'var(--text-primary)', fontSize: '0.9rem', fontWeight: 700 }}>
                     {user.name} {isActive && <span style={{ color: '#06b6d4', fontSize: '0.75rem' }}>(Active)</span>}
-                  </h5>
-                  <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>{user.email}</span>
-                </div>
-              </div>
+                  </span>
+                  {user.email && <span style={{ fontSize: '0.75rem', color: '#94a3b8' }}>{user.email}</span>}
+                </span>
+              </span>
 
               {isActive && <Check size={18} style={{ color: '#06b6d4' }} />}
-            </div>
+            </button>
           );
         })}
       </div>

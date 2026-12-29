@@ -26,6 +26,9 @@ export default function CartDrawer() {
   const [crossSells, setCrossSells] = useState([]);
 
   const [address, setAddress] = useState(currentUser.address || '');
+  useEffect(() => {
+    if (serviceStatus?.access_mode === 'public-demo') setAddress('Demo delivery address');
+  }, [serviceStatus?.access_mode]);
   const ap2Key = 'novaAP2:' + currentUser.id;
   const [review,setReview] = useState(false);
   const refKey = 'novaCheckout:' + currentUser.id + ':' + (serviceStatus?.razorpay_test ? 'test' : serviceStatus?.payment_mode);
@@ -104,6 +107,7 @@ export default function CartDrawer() {
   const subtotal = Number(cart?.subtotal || 0);
   const total = Number(cart?.estimated_total || subtotal);
   const demo = serviceStatus?.payment_mode === 'demo';
+  const publicDemo = serviceStatus?.access_mode === 'public-demo';
   const lock = (value) => { busy.current = value; setIsCheckingOut(value); };
   const closeBag = () => { if (!busy.current && !simModalData && !review) setIsCartOpen(false); };
   const remember = (ref) => {
@@ -333,7 +337,8 @@ export default function CartDrawer() {
 
           {/* Footer & Checkout */}
           <div className="bag-footer-checkout">
-            {items.length > 0 && <label className="checkout-address">Delivery address
+            {items.length > 0 && publicDemo && <p>Demo delivery address · No personal details required.</p>}
+            {items.length > 0 && !publicDemo && <label className="checkout-address">Delivery address
               <input autoComplete="street-address" maxLength={500} value={address} disabled={!!pending || isCheckingOut}
                 placeholder="Street, city and postal code" onChange={e => setAddress(e.target.value)} />
             </label>}

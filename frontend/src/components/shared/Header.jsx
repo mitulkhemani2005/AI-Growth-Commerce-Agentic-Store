@@ -12,7 +12,7 @@ export default function Header({ currentView, setCurrentView }) {
         <button className={currentView === 'store' ? 'selected' : ''} onClick={() => setCurrentView('store')}>The collection</button>
         <button className={currentView === 'admin' ? 'selected' : ''} onClick={() => setCurrentView('admin')}><LayoutGrid size={15} />Operations</button>
         <button className={currentView === 'system' ? 'selected' : ''} onClick={() => setCurrentView('system')}>How it works</button>
-        <a href="/office/">Agent office<ArrowUpRight size={13} /></a>
+        {serviceStatus?.access_mode !== 'public-demo' && <a href="/office/">Agent office<ArrowUpRight size={13} /></a>}
       </nav>
       <div className="header-actions">
         <span className={`connection-pill ${serviceStatus?.background_agents_enabled ? 'online' : ''}`}><i />{serviceStatus?.background_agents_enabled ? 'Agents online' : serviceStatus ? 'Store online' : 'Connecting'}</span>

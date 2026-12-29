@@ -41,3 +41,27 @@ test('reports an HTML warning page instead of treating it as API data', async ()
   globalThis.fetch = async () => new Response('<html>ngrok warning</html>', { headers: { 'content-type': 'text/html' } });
   await assert.rejects(api.getHealth(), /non-JSON response/);
 });
+
+test('public demo uses an anonymous session and never sends stored access tokens', async () => {
+  const values = new Map([['novaAdminToken', 'old-owner'], ['novaCustomerToken', 'old-customer']]);
+  globalThis.sessionStorage = {
+    getItem: key => values.get(key) ?? null,
+    setItem: (key, value) => values.set(key, value),
+  };
+  try {
+    globalThis.fetch = async (url, options) => {
+      assert.equal(options.headers.Authorization, undefined);
+      if (url === '/api/health') return Response.json({ access_mode: 'public-demo' });
+      assert.match(options.headers['X-Nova-Demo-Session'], /^[0-9a-f-]{36}$/i);
+      return Response.json({ ok: true });
+    };
+    await api.getHealth();
+    await api.getCart('user_alex');
+    await api.getAdminOverview();
+    assert.ok(values.get('novaDemoSession'));
+  } finally {
+    globalThis.fetch = async () => Response.json({ access_mode: 'local' });
+    await api.getHealth();
+    delete globalThis.sessionStorage;
+  }
+});

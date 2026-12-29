@@ -135,7 +135,7 @@ def report(topic, text, state):
     )
 
 
-async def run(prompt, history):
+async def run(prompt, history, *, demo_session=None):
     if not guarded_prompt(prompt):
         return {
             "success": False,
@@ -143,7 +143,9 @@ async def run(prompt, history):
             "tool_calls": [],
         }
     text = prompt.lower().strip()
-    async with chat_sessions.conversation("owner") as state:
+    conversation = (chat_sessions.customer_conversation("public-owner", demo_session) if demo_session
+                    else chat_sessions.conversation("owner"))
+    async with conversation as state:
         prior = chat_sessions.context(state, history, prompt)
         if not state and prior:
             for msg in prior:
@@ -153,7 +155,9 @@ async def run(prompt, history):
                         state.update(topic=topic, scope="low" if "low" in msg["content"].lower() else "all")
         topic = topic_for(text, state)
         tools = []
-        if re.match(
+        if demo_session and re.search(r"\bord-[\w-]+\b", text):
+            answer = "The public briefing covers aggregate orders. Open your demo Orders view for your own receipts."
+        elif re.match(
             r"^(?:please |can you |now )*(?:change|raise|lower|update|apply|launch|delete|issue|dispatch|cancel|restock|pay|refund|discount)\b",
             text,
         ):
@@ -196,6 +200,8 @@ async def run(prompt, history):
                     audit("model_errors")
             if not answer:
                 answer = "I can review sales, treasury, order status, inventory or specialist activity. Which report would help?"
-        return await chat_sessions.save(
-            "owner", state, prompt, {"success": True, "response": answer, "tool_calls": tools}
-        )
+        result = {"success": True, "response": answer, "tool_calls": tools}
+        if demo_session:
+            chat_sessions.record_turn(state, prompt, result)
+            return result
+        return await chat_sessions.save("owner", state, prompt, result)

@@ -7,7 +7,7 @@ import { api } from '../../api/client';
 export default function InventoryTab() {
   const { refreshCatalog, showToast } = useStore();
   const { ownerCatalog: catalog, restockPolicy, setRestockPolicy, loadAllAdminData,
-    setIsAddProductModalOpen, setIsBulkPriceModalOpen } = useAdmin();
+    setIsAddProductModalOpen, setIsBulkPriceModalOpen, publicDemo } = useAdmin();
 
   const [editingId, setEditingId] = useState(null);
   const [editStock, setEditStock] = useState('');
@@ -58,6 +58,16 @@ export default function InventoryTab() {
       showToast(`Update error: ${e.message}`, 'error');
     }
   };
+
+  if (publicDemo) return <section>
+    <div className="ops-heading"><div><span className="eyebrow">DEMO CATALOG</span>
+      <h1>Inventory<span>.</span></h1><p>Live product prices and available stock.</p></div></div>
+    <div className="admin-table-wrap"><table className="data-table">
+      <thead><tr><th>Product</th><th>Category</th><th>Stock</th><th>Price</th></tr></thead>
+      <tbody>{catalog.map(p => <tr key={p.id}><td>{p.PRODUCT_NAME}</td><td>{p.PRODUCT_TYPE}</td>
+        <td>{p.STOCK_REMAINING}</td><td>₹{Number(p.PRICE).toFixed(2)}</td></tr>)}</tbody>
+    </table></div>
+  </section>;
 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: '1.5rem' }}>

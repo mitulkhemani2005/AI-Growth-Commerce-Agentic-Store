@@ -5,7 +5,7 @@ import { api } from '../../api/client';
 import OrderPaymentRefs from '../shared/OrderPaymentRefs';
 
 export default function OrdersTab() {
-  const { adminOrders, loadAllAdminData } = useAdmin();
+  const { adminOrders, loadAllAdminData, publicDemo } = useAdmin();
   const [statusFilter, setStatusFilter] = useState('ALL');
   const [updatingId, setUpdatingId] = useState(null);
 
@@ -92,7 +92,7 @@ export default function OrdersTab() {
                       </td>
                       <td>
                         <div style={{ fontWeight: 600, color: 'var(--text-primary)' }}>{ord.customer_name || ord.user_id}</div>
-                        <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{ord.shipping_address || 'Default Address'}</div>
+                        <div style={{ fontSize: '0.72rem', color: '#94a3b8' }}>{publicDemo ? 'Demo order' : ord.shipping_address || 'Default Address'}</div>
                       </td>
                       <td>
                         <ul className="order-line-items">
@@ -128,7 +128,7 @@ export default function OrdersTab() {
                         </span>
                       </td>
                       <td>
-                        {nextStatus && (
+                        {nextStatus && !publicDemo && (
                           <button className="action-btn"
                             style={{ padding: '0.2rem 0.5rem', fontSize: '0.72rem' }}
                             onClick={() => handleUpdateStatus(ord.order_id, nextStatus)}
