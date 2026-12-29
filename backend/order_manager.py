@@ -195,7 +195,7 @@ class OrderManager:
             "tracking_number": None,
             "items": order_items,
             "currency": "INR",
-            "subtotal": total, "total_paise": subtotal, "is_demo": PAYMENT_MODE == "demo",
+            "subtotal": total, "total_paise": subtotal, "is_demo": PAYMENT_MODE == "demo" or bool((payment_details or {}).get("is_demo")),
             "tax": 0.0,
             "total": total,
             "payment_method": payment_method,
@@ -326,7 +326,7 @@ class OrderManager:
                         payload={
                             "order_id": order_id,
                             "tracking_number": order.get("tracking_number"),
-                            "carrier": "Simulated courier" if PAYMENT_MODE == "demo" or RAZORPAY_TEST else "Carrier assigned by owner",
+                            "carrier": "Simulated courier" if PAYMENT_MODE == "demo" or RAZORPAY_TEST or order.get("payment_details", {}).get("is_synthetic") else "Carrier assigned by owner",
                             "eta": "2-3 Business Days"
                         }
                     )

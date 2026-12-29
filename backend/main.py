@@ -74,6 +74,8 @@ async def lifespan(app: FastAPI):
     # Validate every mounted route before reporting a healthy startup.
     access.check_config()
     await asyncio.to_thread(database.import_snapshots)
+    if access.buyer_mode() in {"demo", "simulation"}:
+        await asyncio.to_thread(buyer_agents_fleet._ensure_files)
     await chat_sessions.remove_legacy_customer_history()
     await asyncio.to_thread(sync_controls)
     app.openapi()
@@ -1099,7 +1101,8 @@ def get_admin_overview():
     reviews = review_manager.get_all_reviews()
     agent_status = fleet_status()
 
-    total_revenue = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"])
+    total_revenue = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"]
+                        and not o.get("payment_details", {}).get("is_synthetic"))
     
     # Status breakdown
     status_counts = {}
@@ -1429,7 +1432,7 @@ def get_ai_buyers():
     buyers = []
     if mode == "razorpay_test":
         buyers = buyer_agents_fleet.gateway_buyers()
-    elif mode == "demo":
+    elif mode in {"demo", "simulation"}:
         buyers = buyer_agents_fleet.get_all_buyers()
     return {
         "success": True,

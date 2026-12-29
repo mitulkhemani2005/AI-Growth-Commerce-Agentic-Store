@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import handler from '../api/backend.js';
+import { PassThrough } from 'node:stream';
+
+process.env.NOVA_BACKEND_URL = 'https://api.example.test';
 
 function response() {
   return {
@@ -48,6 +51,20 @@ test('proxy preserves chat sessions and checkout idempotency keys', async t => {
     'x-nova-chat-session': 'chat-id', 'idempotency-key': 'checkout-id'
   }, body: {} }, res);
   assert.equal(res.code, 200);
+});
+
+test('proxy streams Office events to the response', async t => {
+  t.mock.method(globalThis, 'fetch', async () => new Response('data: first\n\ndata: second\n\n', {
+    headers: { 'content-type': 'text/event-stream' },
+  }));
+  const res = new PassThrough();
+  res.setHeader = () => {};
+  res.status = code => { res.code = code; return res; };
+  let body = '';
+  res.on('data', chunk => { body += chunk.toString(); });
+  await handler({ url: '/api/v1/office/chat/stream', method: 'POST', headers: {}, body: {} }, res);
+  assert.equal(res.code, 200);
+  assert.match(body, /data: first[\s\S]*data: second/);
 });
 
 test('proxy preserves binary image responses', async t => {

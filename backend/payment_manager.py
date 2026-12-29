@@ -407,12 +407,13 @@ class PaymentManager:
         amount_paise = paise(refund_amount)
 
         payment_info = order.get("payment_details", {})
+        synthetic = bool(payment_info.get("is_synthetic"))
         payment_id = payment_info.get("razorpay_payment_id")
         rzp_order_id = payment_info.get("razorpay_order_id")
 
         refund_res_data = None
         # Attempt refund via Razorpay API if live SDK and valid payment ID
-        if self.mode == "razorpay" and self.client and payment_id:
+        if not synthetic and self.mode == "razorpay" and self.client and payment_id:
             from backend.settlement import refunds
             previous = refunds.get().get(payment_id)
             if previous and previous["status"] != "failed":
@@ -457,7 +458,7 @@ class PaymentManager:
                 return {"success": True, "pending": True, "refund_status": "review",
                         "message": "Gateway confirmation unavailable. Owner review required."}
 
-        if not refund_res_data and self.mode != "demo":
+        if not refund_res_data and self.mode != "demo" and not synthetic:
             return {"success": False, "error": "A captured gateway payment is required for refunds."}
 
         if not refund_res_data:
@@ -467,7 +468,7 @@ class PaymentManager:
                 "refund_id": mock_refund_id,
                 "amount": refund_amount,
                 "status": "processed",
-                "gateway": "Nova Demo" if self.mode == "demo" else "Razorpay",
+                "gateway": "AI shopper simulation" if synthetic else "Nova Demo" if self.mode == "demo" else "Razorpay",
                 "payment_id": payment_id or f"pay_{uuid.uuid4().hex[:10]}",
                 "razorpay_order_id": rzp_order_id,
                 "reason": reason,
@@ -482,11 +483,8 @@ class PaymentManager:
         # Deduct from treasury
         try:
             from backend.treasury_manager import treasury_manager
-            treasury_manager.deduct_refund(
-                amount=refund_amount,
-                order_id=order_id,
-                reason=reason
-            )
+            if not synthetic:
+                treasury_manager.deduct_refund(amount=refund_amount, order_id=order_id, reason=reason)
         except Exception:
             raise
 
@@ -509,7 +507,7 @@ class PaymentManager:
         return {
             "success": True,
             "approved": True,
-            "message": f"Refund of ₹{refund_amount:,.2f} issued successfully via Razorpay (Refund ID: {refund_res_data['refund_id']}). Order #{order_id} is marked as Refunded and stock has been restored to inventory.",
+            "message": f"Refund of ₹{refund_amount:,.2f} recorded {'in shopper simulation' if synthetic else 'via payment processing'} (Refund ID: {refund_res_data['refund_id']}). Order #{order_id} is marked as Refunded and stock has been restored to inventory.",
             "refund_details": refund_res_data,
             "order": order_res.get("order")
         }
@@ -695,6 +693,31 @@ class PaymentManager:
         if card_details:
             mandate["card_details"] = card_details
         return cart_manager.save_ap2_payment_token(user_id, mandate)
+
+    @serialized
+    def execute_synthetic_buyer_payment(self, *, user_id, shipping_address, customer_name=None,
+                                        customer_email=None, customer_phone=None, notes=None):
+        """Record a synthetic shopper order without contacting a payment gateway or treasury."""
+        from backend.access import buyer_mode
+        from backend.buyer_agents import DEFAULT_BUYER_PERSONAS
+        from backend.cart_manager import cart_manager
+        from backend.order_manager import order_manager
+
+        if buyer_mode() != "simulation" or user_id not in {b["id"] for b in DEFAULT_BUYER_PERSONAS}:
+            return {"success": False, "error": "Synthetic shopper checkout is disabled."}
+        cart = cart_manager.get_cart(user_id)
+        if not cart.get("items"):
+            return {"success": False, "error": "Cart is empty."}
+        details = {"gateway": "AI shopper simulation", "is_demo": True, "is_synthetic": True,
+                   "simulation_id": "sim_" + uuid.uuid4().hex}
+        result = order_manager.create_order(user_id=user_id, items=cart["items"],
+                                            shipping_address=shipping_address, payment_method="AI shopper simulation",
+                                            payment_details=details, customer_name=customer_name,
+                                            customer_email=customer_email, notes=notes)
+        if not result.get("success"):
+            return result
+        return {"success": True, "order_id": result["order_id"], "amount": cart["estimated_total"],
+                "payment_details": details, "order": result["order"]}
 
     @serialized
     def execute_automated_preauthorized_payment(

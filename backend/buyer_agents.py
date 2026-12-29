@@ -125,11 +125,13 @@ class BuyerAgentsFleet:
     def __init__(self, file_path: str = BUYERS_FILE):
         self.file_path = file_path
         self.store = AsyncJSONStore(file_path, default_factory=lambda: list(DEFAULT_BUYER_PERSONAS))
-        self._ensure_files()
+        from backend.access import demo_features
+        if demo_features():
+            self._ensure_files()
 
     def _ensure_files(self):
-        from backend.access import demo_features
-        if not demo_features():
+        from backend.access import buyer_mode
+        if buyer_mode() not in {"demo", "simulation"}:
             return
         data = self.store.get()
         if not data:
@@ -144,16 +146,16 @@ class BuyerAgentsFleet:
                     "name": b["name"],
                     "email": f"{b['id']}@growthcommerce.ai",
                     "shipping_address": f"{b['name']} Residence, Innovation Hub Blvd, Sector 4",
-                    "auto_pay_enabled": True,
+                    "auto_pay_enabled": buyer_mode() == "demo",
                     "cart": [],
-                    "payment_details": {
+                    **({"payment_details": {
                         "card_holder_name": b["name"],
                         "card_number_masked": "4242 •••• •••• 4242",
                         "card_last4": "4242",
                         "exp_month": "12",
                         "exp_year": "2028",
                         "ap2_preauthorized": True
-                    }
+                    }} if buyer_mode() == "demo" else {})
                 })
         if len(users) != len(user_ids):
             AsyncJSONStore(USERS_FILE, list).set(users)
@@ -445,6 +447,8 @@ class BuyerAgentsFleet:
 
         # 1. 24-Hour Return Policy Testing
         user_orders = await order_manager.get_orders_by_user_async(buyer_id)
+        if buyer_mode() == "simulation":
+            user_orders = [o for o in user_orders if o.get("payment_details", {}).get("is_synthetic")]
         return_prob = float(buyer.get("return_probability", 0.10))
 
         if user_orders and random.random() < return_prob:
@@ -492,7 +496,9 @@ class BuyerAgentsFleet:
             if not result.get("success"):
                 return {"success": False, "buyer_id": buyer_id, "error": result.get("error")}
 
-        ap2_res = await payment_manager.execute_automated_preauthorized_payment_async(
+        payment = (payment_manager.execute_synthetic_buyer_payment if buyer_mode() == "simulation"
+                   else payment_manager.execute_automated_preauthorized_payment)
+        ap2_res = await asyncio.to_thread(payment,
             user_id=buyer_id,
             shipping_address=f"{buyer['name']} Residence, Innovation Hub Blvd, Sector 4",
             customer_name=buyer["name"],

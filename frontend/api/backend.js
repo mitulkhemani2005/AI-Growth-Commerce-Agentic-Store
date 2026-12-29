@@ -1,4 +1,7 @@
-// Keep browser traffic on the Vercel origin and bypass ngrok's HTML warning.
+import { Readable } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
+
+// Keep browser traffic on the Vercel origin and preserve Office event streams.
 export default async function handler(request, response) {
   const incoming = new URL(request.url, 'http://nova.local');
   const route = request.query?.__nova_path || incoming.searchParams.get('__nova_path') || incoming.pathname.slice(1);
@@ -13,7 +16,8 @@ export default async function handler(request, response) {
   }
 
   try {
-    const base = process.env.NOVA_BACKEND_URL || process.env.VITE_API_BASE_URL || 'https://frugally-stoneware-paddle.ngrok-free.dev';
+    const base = process.env.NOVA_BACKEND_URL || process.env.VITE_API_BASE_URL;
+    if (!base) return response.status(503).json({ detail: 'Configure NOVA_BACKEND_URL on Vercel.' });
     const target = new URL(base);
     target.pathname = '/' + route;
     incoming.searchParams.delete('__nova_path');
@@ -29,12 +33,19 @@ export default async function handler(request, response) {
     }
     const upstream = await fetch(target, options);
     response.setHeader('Cache-Control', 'no-store');
-    response.setHeader('Content-Type', upstream.headers.get('content-type') || 'application/octet-stream');
+    const contentType = upstream.headers.get('content-type') || 'application/octet-stream';
+    response.setHeader('Content-Type', contentType);
+    if (contentType.includes('text/event-stream') && upstream.body) {
+      response.status(upstream.status);
+      await pipeline(Readable.fromWeb(upstream.body), response);
+      return;
+    }
     return response.status(upstream.status).send(Buffer.from(await upstream.arrayBuffer()));
   } catch (error) {
+    if (response.headersSent) { response.destroy?.(error); return; }
     const timeout = ['TimeoutError', 'AbortError'].includes(error.name);
     return response.status(timeout ? 504 : 502).json({
-      detail: timeout ? 'Nova backend request timed out.' : 'Nova backend is unreachable. Keep Uvicorn and ngrok running.',
+      detail: timeout ? 'Nova backend request timed out.' : 'Nova backend is unreachable. Check NOVA_BACKEND_URL and the API service.',
     });
   }
 }

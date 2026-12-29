@@ -14,5 +14,8 @@ export function officePlugin() {
     response.setHeader('Content-Type', types[extname(path)] || 'application/octet-stream');
     createReadStream(path).pipe(response);
   };
-  return {name:'nova-office', configResolved(config) {output=resolve(config.root,config.build.outDir,'office');}, configureServer(server) {server.middlewares.use(middleware);}, configurePreviewServer(server) {server.middlewares.use(middleware);}, closeBundle() {if(existsSync(root)) cpSync(root, output, {recursive:true});}};
+  return {name:'nova-office', configResolved(config) {output=resolve(config.root,config.build.outDir,'office');}, configureServer(server) {server.middlewares.use(middleware);}, configurePreviewServer(server) {server.middlewares.use(middleware);}, closeBundle() {
+    if (!existsSync(root)) throw new Error('Agent Office assets are missing. Include repository files outside the frontend root in the build.');
+    cpSync(root, output, {recursive:true});
+  }};
 }

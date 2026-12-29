@@ -5,6 +5,10 @@
   },
   "rewrites": [
     {
+      "source": "/office/",
+      "destination": "/office/index.html"
+    },
+    {
       "source": "/api/:path*",
       "destination": "/api/backend?__nova_path=api/:path*"
     },

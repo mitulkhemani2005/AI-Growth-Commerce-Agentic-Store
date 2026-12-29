@@ -49,8 +49,13 @@ For a durable attachment, declare `shared-ai` as an external network in Ollama's
 | `FRONTEND_URL` | `https://ai-growth-commerce-agentic-store.vercel.app` or your exact frontend origin |
 | `CORS_ORIGINS` | Optional comma-separated additional origins |
 | `AI_ENABLED` / `BACKGROUND_AGENTS_ENABLED` | `true` / `true` |
-| `PAYMENT_MODE` / `BUYER_SIMULATION_ENABLED` | `razorpay` / `false` (replace any old `PAYMENT_MODE=demo` setting) |
+| `PAYMENT_MODE` | `razorpay` (replace any old `demo` value) |
+| `BUYER_SIMULATION_ENABLED` | Fixed to `true` in the Coolify Compose file |
 | `NOVA_DATABASE_URL` | Empty for persistent SQLite, or a reachable PostgreSQL DSN |
+
+The storefront and Operations are on the Vercel frontend at `/` and `/admin`. The architecture explorer is at `/system` and Agent Office is at `/office/`. The backend runs the specialist workers and AI shoppers in the same API container. No separate frontend container is needed on Coolify.
+
+With `BUYER_SIMULATION_ENABLED=true`, the five AI shoppers use simulated payments independently of the storefront's Razorpay configuration. Their orders are marked as synthetic, never charge or refund a gateway payment, and do not credit or debit the treasury. They do change the shared inventory and create orders and reviews, so use a dedicated portfolio store database. Pause their schedule in Operations if needed.
 
 No access tokens are needed in open mode. Anyone who can reach the API can operate the admin dashboard, change inventory and view customer and order data. Restrict access at your proxy or use server mode before handling real customer data. CORS does not restrict direct API access.
 
@@ -66,6 +71,8 @@ curl -fsS https://api.example.com/api/live
 curl -fsS https://api.example.com/api/health
 curl -fsS https://api.example.com/api/ready
 curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/health
+curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/admin/buyers
+curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/v1/office/models
 ```
 
 `/api/live` returns `alive: true`. Once Ollama is ready, `/api/health` reports `ai_ready: true` and `/api/ready` reports `ready: true`. The Vercel request should return the same JSON health response. On the server, verify Docker DNS and Ollama from the API container without opening a host port:
@@ -73,6 +80,10 @@ curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/health
 ```sh
 docker exec YOUR_NOVA_API_CONTAINER python -c 'from backend.ollama_loader import get_base_host, get_available_models; print(get_base_host(), get_available_models())'
 ```
+
+In the Vercel project, use the `frontend` root, Vite, `npm run build` and output `dist`. Include repository source files outside the root directory in the build so the committed Agent Office assets are available. After deployment, open `/admin`, select **AI shoppers**, and trigger a shopper. Check **Orders & delivery** and the activity stream for the resulting simulated order. Open `/office/` and send a short message to verify streaming through the Vercel proxy. Check `/system` for the architecture explorer.
+
+A fresh Coolify volume starts from the repository catalog. To use your existing local store state, migrate a private database backup to the deployment and verify it before starting workers. Keep local customer and payment data out of Git.
 
 To run this API-only configuration outside Coolify, use a private env file with the same runtime settings and run `docker compose --env-file .env.docker -f compose.coolify.yaml up -d --build`. Its `api` service accepts requests from peers on its Docker networks.
 
@@ -197,7 +208,7 @@ SQLite is the default. The first local demo uses a copy of the repository’s JS
 
 Open access is the default. Storefront profiles and Operations are available without sign-in. Visitors share the store's data and can modify it through the admin API. Use a trusted network or an authenticating reverse proxy. For built-in protection with `compose.yaml` or a native deployment, set `NOVA_ACCESS_MODE=server`, a unique `NOVA_ADMIN_TOKEN` and `NOVA_CUSTOMER_TOKENS` as a JSON object mapping user IDs to unique random tokens of at least 32 characters. Generate each with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. The frontend then presents the corresponding sign-in forms. Keep tokens out of Git and browser build variables.
 
-Payment verification, webhook signatures and server-side credential protection remain enabled. Live payment mode does not run synthetic shopper payments or allow test-store resets. For local payment testing only, explicitly set `PAYMENT_MODE=demo` or use the Razorpay test profile.
+Payment verification, webhook signatures and server-side credential protection remain enabled. Live payment mode never charges synthetic shoppers and does not allow test-store resets. Shopper simulation can be enabled separately with `BUYER_SIMULATION_ENABLED=true`. For local payment testing only, explicitly set `PAYMENT_MODE=demo` or use the Razorpay test profile.
 
 ### Test Razorpay with customer approval
 

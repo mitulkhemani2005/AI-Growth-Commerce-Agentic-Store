@@ -65,7 +65,7 @@ export default function BuyersTab() {
     }
   };
 
-  if (buyerMode === 'unavailable') return <p className="glass-panel">AI shopper automation is unavailable with live payments.</p>;
+  if (buyerMode === 'unavailable') return <p className="glass-panel">Enable shopper simulation in the server configuration to run AI shoppers.</p>;
   if (!buyerMode) return <p role="status">Connecting to the shopper fleet…</p>;
 
   return (
@@ -77,7 +77,7 @@ export default function BuyersTab() {
             AI shoppers
           </h2>
           <p style={{ fontSize: '0.82rem', color: '#94a3b8' }}>
-            {gateway ? 'Shopper cycles sign AP2 approvals and complete Razorpay’s hosted test payment. The verified orders appear in Orders & delivery.' : 'Five shopper personas exercise purchases and returns in the demo store.'}
+            {gateway ? 'Shopper cycles sign AP2 approvals and complete Razorpay’s hosted test payment. The verified orders appear in Orders & delivery.' : 'Five shopper personas exercise purchases and returns using simulated payments. Orders appear in Orders & delivery.'}
           </p>
         </div>
 
@@ -194,7 +194,7 @@ export default function BuyersTab() {
                   padding: '0.15rem 0.5rem',
                   borderRadius: '9999px'
                 }}>
-                  {gateway ? 'AP2 · Razorpay test' : 'Demo checkout'}
+                  {gateway ? 'AP2 · Razorpay test' : 'Simulated checkout'}
                 </span>
               </div>
 
@@ -217,7 +217,7 @@ export default function BuyersTab() {
                   <strong style={{ color: 'var(--text-primary)' }}>{(buyer.preferred_categories || []).join(', ')}</strong>
                 </div>
                 <div style={{ display: 'flex', justifyContent: 'space-between' }}>
-                  <span style={{ color: '#94a3b8' }}> {gateway ? 'Captured test spend' : 'Demo spend'}</span>
+                  <span style={{ color: '#94a3b8' }}> {gateway ? 'Captured test spend' : 'Simulated spend'}</span>
                   <strong style={{ color: '#4a7042', fontFamily: 'monospace' }}>
                     ₹{Number(buyer.total_spent || 0).toFixed(2)}
                   </strong>

@@ -1296,6 +1296,7 @@ class OrderManagementAgent:
         for o in all_orders:
             oid = o.get("order_id")
             st = o.get("status", "Confirmed")
+            simulated = bool(o.get("payment_details", {}).get("is_synthetic"))
             status_counts[st] += 1
             last_up = o.get("last_updated_at") or o.get("created_at")
             if not last_up:
@@ -1313,7 +1314,7 @@ class OrderManagementAgent:
                         status_counts["Confirmed"] += 1
 
                 # 2. Dispatched -> Shipped
-                elif st == "Dispatched" and elapsed >= 60 and (PAYMENT_MODE == "demo" or RAZORPAY_TEST):
+                elif st == "Dispatched" and elapsed >= 60 and (PAYMENT_MODE == "demo" or RAZORPAY_TEST or simulated):
                     res = await self.advance_order(oid, "Shipped", reason="Auto-advanced carrier transit lifecycle (1m)")
                     if res.get("success"):
                         auto_advanced.append(f"{oid}: Dispatched -> Shipped")
@@ -1321,7 +1322,7 @@ class OrderManagementAgent:
                         status_counts["Shipped"] += 1
 
                 # 3. Shipped -> Delivered
-                elif st == "Shipped" and elapsed >= 120 and (PAYMENT_MODE == "demo" or RAZORPAY_TEST):
+                elif st == "Shipped" and elapsed >= 120 and (PAYMENT_MODE == "demo" or RAZORPAY_TEST or simulated):
                     res = await self.advance_order(oid, "Delivered", reason="Auto-advanced doorstep delivery lifecycle (2m)")
                     if res.get("success"):
                         auto_advanced.append(f"{oid}: Shipped -> Delivered")
@@ -1427,7 +1428,8 @@ class FinanceManagerAgent:
         treasury_summary = treasury_manager.get_summary()
         mismatches = []
         from backend.database import paise
-        total_order_revenue = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded", "Pending"])
+        total_order_revenue = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded", "Pending"]
+                                  and not o.get("payment_details", {}).get("is_synthetic"))
         ledger_net = paise(treasury_summary["total_sales_revenue"]) - paise(treasury_summary["total_refunds_deducted"])
         if paise(total_order_revenue) != ledger_net:
             mismatches.append({"kind": "net_revenue", "delta_paise": paise(total_order_revenue) - ledger_net})
@@ -1454,7 +1456,7 @@ class FinanceManagerAgent:
         }
 
     def calculate_unit_economics(self) -> Dict[str, Any]:
-        orders = order_manager.get_all_orders()
+        orders = [o for o in order_manager.get_all_orders() if not o.get("payment_details", {}).get("is_synthetic")]
         total_rev = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"])
         aov = round(total_rev / len(orders), 2) if orders else 0.0
         return {
@@ -1645,7 +1647,9 @@ class DispatcherAgent:
 
     def create_shipping_label(self, order_id: str, carrier: Optional[str] = None) -> Dict[str, Any]:
         """Dispatch a test order with simulated tracking."""
-        if PAYMENT_MODE != "demo" and not RAZORPAY_TEST:
+        order = order_manager.get_order_by_id(order_id)
+        simulated = bool(order and order.get("payment_details", {}).get("is_synthetic"))
+        if PAYMENT_MODE != "demo" and not RAZORPAY_TEST and not simulated:
             return {"success": False, "error": "A carrier confirmation is required for live fulfillment."}
         tracking_num = f"TRK-{uuid.uuid4().hex[:6].upper()}"
         res = order_manager.assign_tracking_number(order_id, tracking_num)
@@ -2336,7 +2340,8 @@ class CEOAgent:
     def get_business_forecast(self, timeframe_days: int = 7) -> Dict[str, Any]:
         summary = treasury_manager.get_summary()
         orders = order_manager.get_all_orders()
-        active_rev = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"])
+        active_rev = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"]
+                         and not o.get("payment_details", {}).get("is_synthetic"))
         return {
             "success": True,
             "timeframe_days": timeframe_days,
@@ -2423,7 +2428,8 @@ class CEOAgent:
             elif tool_name in ["get_admin_dashboard_metrics", "get_store_overview"]:
                 orders = order_manager.get_all_orders()
                 products = inventory_manager.get_all_products()
-                total_rev = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"])
+                total_rev = sum(o.get("total", 0) for o in orders if o.get("status") not in ["Cancelled", "Refunded"]
+                                and not o.get("payment_details", {}).get("is_synthetic"))
                 low_stock = [p for p in products if p.get("STOCK_REMAINING", 0) <= 5]
                 return {
                     "success": True,

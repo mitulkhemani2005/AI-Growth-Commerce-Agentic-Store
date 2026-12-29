@@ -127,7 +127,7 @@ def sync_controls():
             background_worker.update_agent_interval(key.split(":", 1)[1], value)
         elif key == "gateway_buyer_schedule" and buyer_mode() == "razorpay_test":
             background_worker.agent_states["buyer_agents"]["enabled"] = value
-        elif key == "buyer_agents" and buyer_mode() == "demo":
+        elif key == "buyer_agents" and buyer_mode() in {"demo", "simulation"}:
             background_worker.agent_states[key]["enabled"] = value
         elif key != "buyer_agents" and key in background_worker.agent_states:
             background_worker.agent_states[key]["enabled"] = value

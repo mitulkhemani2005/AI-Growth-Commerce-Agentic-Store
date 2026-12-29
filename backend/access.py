@@ -49,6 +49,8 @@ def buyer_mode():
         return "demo"
     if RAZORPAY_TEST and not secured():
         return "razorpay_test"
+    if PAYMENT_MODE == "razorpay" and not RAZORPAY_TEST and os.getenv("BUYER_SIMULATION_ENABLED", "false").lower() in {"true", "1", "yes", "on"}:
+        return "simulation"
     return "unavailable"
 
 
