@@ -26,9 +26,6 @@ export default function CartDrawer() {
   const [crossSells, setCrossSells] = useState([]);
 
   const [address, setAddress] = useState(currentUser.address || '');
-  useEffect(() => {
-    if (serviceStatus?.access_mode === 'public-demo') setAddress('Demo delivery address');
-  }, [serviceStatus?.access_mode]);
   const ap2Key = 'novaAP2:' + currentUser.id;
   const [review,setReview] = useState(false);
   const refKey = 'novaCheckout:' + currentUser.id + ':' + (serviceStatus?.razorpay_test ? 'test' : serviceStatus?.payment_mode);
@@ -107,7 +104,7 @@ export default function CartDrawer() {
   const subtotal = Number(cart?.subtotal || 0);
   const total = Number(cart?.estimated_total || subtotal);
   const demo = serviceStatus?.payment_mode === 'demo';
-  const publicDemo = serviceStatus?.access_mode === 'public-demo';
+  const paymentsUnavailable = serviceStatus?.payment_configured === false;
   const lock = (value) => { busy.current = value; setIsCheckingOut(value); };
   const closeBag = () => { if (!busy.current && !simModalData && !review) setIsCartOpen(false); };
   const remember = (ref) => {
@@ -156,7 +153,7 @@ export default function CartDrawer() {
     } finally { lock(false); }
   };
   const beginCheckout = async (ap2 = false) => {
-    if (!items.length || busy.current || pending) return;
+    if (!items.length || busy.current || pending || paymentsUnavailable) return;
     lock(true);
     try {
       if (!demo) await loadPaymentSdk();
@@ -337,8 +334,7 @@ export default function CartDrawer() {
 
           {/* Footer & Checkout */}
           <div className="bag-footer-checkout">
-            {items.length > 0 && publicDemo && <p>Demo delivery address · No personal details required.</p>}
-            {items.length > 0 && !publicDemo && <label className="checkout-address">Delivery address
+            {items.length > 0 && <label className="checkout-address">Delivery address
               <input autoComplete="street-address" maxLength={500} value={address} disabled={!!pending || isCheckingOut}
                 placeholder="Street, city and postal code" onChange={e => setAddress(e.target.value)} />
             </label>}
@@ -372,11 +368,12 @@ export default function CartDrawer() {
                 {!demo && <button className="nike-pill-btn secondary-white" disabled={isCheckingOut} onClick={() => checkStatus(false,true)}>Resume Razorpay checkout</button>}
                 {demo && <button className="nike-pill-btn secondary-white" disabled={isCheckingOut} onClick={() => checkStatus(true)}>Cancel demo checkout</button>}
               </> : <>
+              {paymentsUnavailable && items.length > 0 && <div role="status">Payments are currently unavailable.</div>}
               {items.length > 0 && <button className="nike-pill-btn secondary-white"
-                disabled={!serviceStatus || isCheckingOut || address.trim().length < 8 || total>25000}
+                disabled={!serviceStatus || paymentsUnavailable || isCheckingOut || address.trim().length < 8 || total>25000}
                 onClick={() => setReview(true)}>{total>25000 ? 'AP2 limit ₹25,000 · Use standard checkout' : 'Review AP2 checkout'}</button>}
               <button className="nike-pill-btn primary-black" style={{ width:'100%', justifyContent:'center' }}
-                onClick={() => beginCheckout(false)} disabled={!serviceStatus || !items.length || isCheckingOut || address.trim().length < 8}>
+                onClick={() => beginCheckout(false)} disabled={!serviceStatus || paymentsUnavailable || !items.length || isCheckingOut || address.trim().length < 8}>
                 <CreditCard size={17} />
                 <span>{isCheckingOut ? 'Opening checkout…' : (demo ? 'Demo checkout' : serviceStatus?.razorpay_test ? 'Razorpay test checkout' : 'Pay with Razorpay')}</span>
               </button></>}

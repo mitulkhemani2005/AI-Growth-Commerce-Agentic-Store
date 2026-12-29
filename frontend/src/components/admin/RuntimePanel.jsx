@@ -4,7 +4,7 @@ import { useAdmin } from '../../context/AdminContext';
 import { useStore } from '../../context/StoreContext';
 import { api } from '../../api/client';
 export default function RuntimePanel() {
-  const { runtime, fetchTelemetry, publicDemo } = useAdmin();
+  const { runtime, fetchTelemetry } = useAdmin();
   const { showToast } = useStore();
   const [retrying, setRetrying] = useState(false);
   const gpu = runtime?.gpu;
@@ -56,7 +56,7 @@ export default function RuntimePanel() {
         <div><dt>Inference</dt><dd>{gpu?.inference?.active ? 'Generating' : ready ? 'Ready for requests' : '—'}</dd></div>
       </dl>
       {gpu?.inference?.last_error && <p className="inline-error">{gpu.inference.last_error}</p>}
-      {!publicDemo && runtime?.ai_enabled && !ready && (
+      {runtime?.ai_enabled && !ready && (
         <button type="button" className="button button-dark" onClick={retry} disabled={retrying}>
           <RefreshCw size={15} aria-hidden="true" />{retrying ? 'Loading model…' : 'Retry model load'}
         </button>

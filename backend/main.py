@@ -16,7 +16,7 @@ from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field, ConfigDict
 from backend.config import AI_ENABLED, BACKGROUND_AGENTS_ENABLED, PAYMENT_MODE, RAZORPAY_TEST
 from backend.transactions import serialized
-from backend import access, database, ap2_checkout, public_demo
+from backend import access, database, ap2_checkout
 from backend.guardrails import public_order
 from backend import chat_sessions
 from backend.async_store import AsyncJSONStore
@@ -131,12 +131,10 @@ app.include_router(settlement_router)
 @app.get("/api/health")
 def health():
     gpu = gpu_status() if AI_ENABLED else {"model": configured_model(), "loaded": False, "gpu_resident": False, "processor": "Disabled"}
-    if access.public_mode() and "inference" in gpu:
-        gpu = {**gpu, "inference": {k: v for k, v in gpu["inference"].items()
-                                   if k in {"completed", "failed", "waiting", "active", "last_queue_ms", "rejected"}}}
     ai_ready = gpu["loaded"]
     return {"status": "ok" if not AI_ENABLED or ai_ready else "degraded", "name": "Nova",
-            "payment_mode": PAYMENT_MODE, "razorpay_test": RAZORPAY_TEST, "access_mode": "public-demo" if access.public_mode() else "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": ai_ready,
+            "payment_mode": PAYMENT_MODE, "payment_configured": PAYMENT_MODE == "demo" or payment_manager.client is not None,
+            "razorpay_test": RAZORPAY_TEST, "access_mode": "open" if access.open_access() else "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": ai_ready,
             "background_agents_enabled": background_worker._running, "gpu": gpu,
             "store_reset_available": access.store_reset_available(),
             "runtime_error": MODEL_UNAVAILABLE if AI_ENABLED and not ai_ready else None,
@@ -145,8 +143,7 @@ def health():
 
 @app.get("/api/admin/runtime")
 def runtime_status():
-    fleet = fleet_status()
-    return {**health(), "fleet": public_demo.fleet_view(fleet) if access.public_mode() else fleet}
+    return {**health(), "fleet": fleet_status()}
 
 
 @app.post("/api/admin/runtime/retry")
@@ -281,10 +278,6 @@ class SettingsRequest(RequestModel):
 
 @app.get("/api/user")
 def get_user_profile(request: Request, user_id: str = "user_alex"):
-    if access.public_mode():
-        profile = request.state.demo_profile
-        return {"user_id": profile, "name": public_demo.PROFILES[profile], "email": "",
-                "shipping_address": public_demo.ADDRESS, "auto_pay_enabled": False}
     user_id = request.state.user_id or user_id
     user = cart_manager.get_user(user_id)
     if not user:
@@ -330,9 +323,7 @@ def public_product(row):
 
 @app.get("/api/admin/inventory")
 def owner_inventory():
-    products = inventory_manager.get_all_products()
-    return {"products": [public_product(p) for p in products] if access.public_mode() else products,
-            "restock_policy": restock_policy.get()}
+    return {"products": inventory_manager.get_all_products(), "restock_policy": restock_policy.get()}
 
 
 @app.get("/api/inventory/{product_id}")
@@ -350,14 +341,6 @@ def get_cart(user_id: str = "user_alex"):
 @app.post("/api/cart/add")
 @serialized
 def add_to_cart(req: AddToCartRequest):
-    if access.public_mode():
-        product = inventory_manager.get_product_by_id(req.product_id)
-        if not product or product["id"] != req.product_id or product.get("STOCK_REMAINING", 0) < 1:
-            raise HTTPException(400, "Demo product unavailable. Use a catalog product ID.")
-        cart = cart_manager.get_cart(req.user_id)
-        existing = sum(item["quantity"] for item in cart["items"] if item["id"] == req.product_id)
-        if req.quantity > 5 or existing + req.quantity > 5 or cart["item_count"] + req.quantity > 20:
-            raise HTTPException(422, "Demo bags are limited to 5 per product and 20 items total.")
     result = cart_manager.add_to_cart(
         user_id=req.user_id,
         product_identifier=req.product_id,
@@ -366,8 +349,6 @@ def add_to_cart(req: AddToCartRequest):
     )
     if not result.get("success"):
         raise HTTPException(status_code=400, detail=result.get("error", "Failed to add to cart"))
-    if access.public_mode() and result.get("product"):
-        result["product"] = public_product(result["product"])
     return result
 
 @app.post("/api/cart/remove")
@@ -407,8 +388,6 @@ def checkout(req: CheckoutRequest):
         items_summary=f"{len(order.get('items', []))} items",
         customer=order.get("customer_name", req.user_id)
     )
-    if access.public_mode():
-        result["order"] = public_order(order)
     return result
 
 # Razorpay Payment Gateway Endpoints
@@ -419,6 +398,7 @@ def get_payment_config():
     return {
         "key_id": payment_manager.get_public_key_id(),
         "gateway": "Razorpay" if PAYMENT_MODE == "razorpay" else "Nova Demo",
+        "configured": PAYMENT_MODE == "demo" or payment_manager.client is not None,
         "mode": PAYMENT_MODE, "test_mode": RAZORPAY_TEST, "ap2_limit_paise": 2500000
     }
 
@@ -445,7 +425,7 @@ def create_order_from_review(req: RazorpayCreateOrderRequest, key: str | None = 
             raise HTTPException(409, "The bag changed. Review the current items and total before approving.")
         if cart["total_paise"] > 2500000:
             raise HTTPException(422, "AP2 is limited to ₹25,000. Choose standard checkout.")
-    if (access.secured() or req.ap2 or RAZORPAY_TEST) and len(req.shipping_address) < 8:
+    if (access.secured() or req.ap2 or PAYMENT_MODE == "razorpay") and len(req.shipping_address) < 8:
         raise HTTPException(422, "Enter a delivery address before checkout.")
     # Groups keep order references distinct from phone or card numbers in chat.
     identity_hex = uuid.uuid4().hex.upper()
@@ -587,14 +567,9 @@ def get_orders(request: Request, user_id: Optional[str] = None, limit: int = 50,
 
 
 @app.get("/api/admin/orders")
-def get_admin_all_orders(request: Request):
+def get_admin_all_orders():
     """Returns 100% of all customer and AI shopper orders for the Admin Dashboard."""
-    if access.public_mode():
-        orders = [order for profile in public_demo.PROFILES
-                  for order in order_manager.get_orders_by_user(public_demo.customer_id(request.state.demo_session, profile))]
-        orders = [{**public_order(order), "customer_name": "Demo shopper"} for order in orders]
-    else:
-        orders = order_manager.get_all_orders()
+    orders = order_manager.get_all_orders()
     return {
         "count": len(orders),
         "orders": orders
@@ -617,12 +592,9 @@ def refund_order(order_id: str, request: Request, reason: Optional[str] = "Custo
     order = order_manager.get_order_by_id(order_id)
     if not order or order["user_id"] != customer:
         raise HTTPException(404, "Order not found")
-    reason = "Demo refund" if access.public_mode() else (reason or "Customer Request")[:250]
-    res = payment_manager.process_refund(order_id=order_id, reason=reason)
+    res = payment_manager.process_refund(order_id=order_id, reason=(reason or "Customer Request")[:250])
     if not res.get("success"):
         raise HTTPException(status_code=400, detail=res.get("error", "Refund failed"))
-    if access.public_mode() and isinstance(res.get("order"), dict):
-        res["order"] = public_order(res["order"])
     return res
 
 
@@ -704,8 +676,6 @@ async def customer_chat_history(
 @app.get("/api/admin/chat/history")
 @app.delete("/api/admin/chat/history")
 async def owner_chat_history(request: Request):
-    if access.public_mode():
-        return await chat_sessions.customer_history("public-owner", request.state.demo_session, request.method == "DELETE")
     return await chat_sessions.history_for("owner", request.method == "DELETE")
 
 
@@ -1159,7 +1129,7 @@ def get_admin_overview():
             "agent_autonomous_actions": total_actions
         },
         "status_breakdown": status_counts,
-        "low_stock_items": [public_product(p) for p in low_stock[:6]] if access.public_mode() else low_stock[:6]
+        "low_stock_items": low_stock[:6]
     }
 
 @app.get("/api/admin/agents/status")
@@ -1212,8 +1182,6 @@ def get_admin_agent_logs(limit: int = 60):
     """Returns recent 24/7 autonomous agent audit log entries."""
     from backend.admin_agents import get_agent_logs as fetch_agent_logs
     logs = fetch_agent_logs(limit=limit)
-    if access.public_mode():
-        logs = public_demo.log_view(logs)
     return {"logs": logs, "count": len(logs)}
 
 @app.get("/api/admin/agent-memory")
@@ -1365,15 +1333,15 @@ async def get_ceo_report():
     return report
 
 @app.post("/api/admin/chat")
-async def admin_chat(req: AdminChatRequest, request: Request):
+async def admin_chat(req: AdminChatRequest):
     """Read-only executive briefing grounded in store metrics."""
     if not req.prompt.strip():
         raise HTTPException(status_code=400, detail="Prompt cannot be empty")
     
-    if access.public_mode():
-        from backend.owner_dialogue import run
-        return await run(req.prompt, None, demo_session=request.state.demo_session)
-    output = await admin_chat_agent.run_prompt(prompt=req.prompt, conversation_history=req.conversation_history)
+    output = await admin_chat_agent.run_prompt(
+        prompt=req.prompt,
+        conversation_history=req.conversation_history
+    )
     return output
 
 

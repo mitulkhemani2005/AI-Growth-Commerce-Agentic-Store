@@ -1,4 +1,4 @@
-"""HTTP access boundary shared by the store and Office. Local demos are loopback-only."""
+"""HTTP access boundary shared by the store and Office."""
 from collections import deque
 from functools import lru_cache
 import hmac
@@ -14,7 +14,6 @@ from urllib.parse import urlparse
 
 from fastapi.responses import JSONResponse
 from backend.config import PAYMENT_MODE, RAZORPAY_TEST
-from backend import public_demo
 
 _limits = {}
 _lock = threading.Lock()
@@ -25,12 +24,12 @@ BLOCK = {"/api/payment/card-checkout", "/api/payment/credentials", "/api/custome
 OWNER = {"/api/settings", "/api/simulation/failure-test", "/api/payment/dashboard-info"}
 
 
-def public_mode():
-    return os.getenv("NOVA_ACCESS_MODE", "local") == "public-demo"
+def open_access():
+    return os.getenv("NOVA_ACCESS_MODE", "open") == "open"
 
 
 def secured():
-    return not public_mode() and (os.getenv("NOVA_ACCESS_MODE", "local") != "local" or (PAYMENT_MODE != "demo" and not RAZORPAY_TEST))
+    return not open_access() and (os.getenv("NOVA_ACCESS_MODE", "open") != "local" or (PAYMENT_MODE != "demo" and not RAZORPAY_TEST))
 
 
 def customers():
@@ -42,7 +41,7 @@ def customers():
 
 
 def demo_features():
-    return PAYMENT_MODE == "demo" and not secured() and not public_mode()
+    return PAYMENT_MODE == "demo" and not secured()
 
 
 def buyer_mode():
@@ -58,18 +57,18 @@ def store_reset_available():
 
 
 def check_config():
-    mode = os.getenv("NOVA_ACCESS_MODE", "local")
-    if mode not in {"local", "public-demo", "server"}:
-        raise RuntimeError("NOVA_ACCESS_MODE must be local, public-demo, or server.")
-    if public_mode() and (PAYMENT_MODE != "demo" or os.getenv("NOVA_DATABASE_URL", "").strip()
-                          or os.getenv("NOVA_STORAGE", "sql") != "sql"):
-        raise RuntimeError("Public demo requires simulated payments and isolated SQLite storage.")
+    if os.getenv("NOVA_ACCESS_MODE", "open") not in {"open", "local", "server"}:
+        raise RuntimeError("NOVA_ACCESS_MODE must be open, local or server.")
     if RAZORPAY_TEST and (not os.getenv("RAZORPAY_KEY_ID", "").startswith("rzp_test_") or not os.getenv("RAZORPAY_KEY_SECRET")):
         raise RuntimeError("Local Razorpay testing requires an rzp_test_ key and a test secret.")
     if os.getenv("NOVA_STORAGE", "sql") not in {"sql", "json"} or os.getenv("NOVA_WORKER_MODE", "embedded") not in {"embedded", "external"}:
         raise RuntimeError("Invalid storage or worker mode.")
     if os.getenv("NOVA_STORAGE") == "json" and (not demo_features() or os.getenv("NOVA_WORKER_MODE") == "external"):
         raise RuntimeError("SQL storage is required for protected access or external workers.")
+    if PAYMENT_MODE == "razorpay" and not RAZORPAY_TEST:
+        values = [os.getenv(name, "") for name in ("RAZORPAY_WEBHOOK_SECRET", "RAZORPAY_KEY_SECRET", "RAZORPAY_KEY_ID")]
+        if any(values) and any(not value or "your_key" in value or "your_razorpay" in value for value in values):
+            raise RuntimeError("Configure all Razorpay credentials and the webhook secret before enabling the gateway.")
     if secured():
         owner = os.getenv("NOVA_ADMIN_TOKEN", "")
         tokens = customers()
@@ -123,20 +122,12 @@ async def protect(request, call_next):
         return await call_next(request)
     ip = request.client.host if request.client else ""
     strict = secured()
-    public = public_mode()
-    if public:
-        if not public_demo.allowed(request.method, path):
-            return denied(403, "This capability is unavailable in the public demo.")
-        session = public_demo.visitor_id(request)
-        if public_demo.needs_session(request.method, path) and session is None:
-            return denied(400, "A random demo session ID is required.")
-        request.state.demo_session = session
-    elif not strict:
+    if not strict and not open_access():
         local_peer = ip in LOCAL or (os.getenv("NOVA_DOCKER_LOOPBACK") == "true" and ip == docker_gateway())
         local_host = request.url.hostname in LOCAL or (ip == "testclient" and request.url.hostname == "testserver")
         if not local_peer or not local_host:
             return denied(403, "Local demo accepts loopback connections only.")
-    if not strict and not public and request.headers.get("origin"):
+    if not strict and not open_access() and request.headers.get("origin"):
         if urlparse(request.headers["origin"]).hostname not in LOCAL:
             return denied(403, "Untrusted origin.")
     if path in BLOCK or path.startswith(("/api/v1/office/upload", "/api/v1/office/user-tables")):
@@ -146,13 +137,13 @@ async def protect(request, call_next):
     if path == "/api/admin/reset-store" and not store_reset_available():
         return denied(403, "Store reset is available in local demo and Razorpay test mode with the embedded worker.")
     if not demo_features() and path in {"/api/admin/treasury/reset", "/api/simulation/failure-test",
-                           "/api/settings", "/api/payment/ap2-save-token", "/api/payment/agent-autopay",
+                           "/api/payment/ap2-save-token", "/api/payment/agent-autopay",
                            "/api/chat/conversational-checkout"}:
         return denied(403, "Demo feature disabled.")
     owner = path.startswith(("/api/admin", "/api/v1/office")) or path in OWNER
     supplied = request.headers.get("Authorization", "").encode()
     secret = os.getenv("NOVA_ADMIN_TOKEN", "")
-    if owner and not public and (strict or secret) and (not secret or not hmac.compare_digest(supplied, ("Bearer " + secret).encode())):
+    if owner and not open_access() and (strict or secret) and (not secret or not hmac.compare_digest(supplied, ("Bearer " + secret).encode())):
         return denied(401, "Owner access required.")
     request.state.owner = owner
     request.state.user_id = None
@@ -165,9 +156,8 @@ async def protect(request, call_next):
             return denied(403, "Customer mismatch.")
         if path in {"/api/cart", "/api/cart/clear", "/api/cart/cross-sells", "/api/payment/ap2-status"} and "user_id" not in request.query_params:
             return denied(400, "Supply the signed-in customer ID.")
-    raw = b""
     if request.method not in {"GET", "HEAD"}:
-        cap = 32768 if public else 1048576 if path == "/api/payment/webhook" else 131072
+        cap = 1048576 if path == "/api/payment/webhook" else 131072
         length = request.headers.get("content-length", "0")
         if not length.isdigit() or int(length) > cap or request.headers.get("transfer-encoding"):
             return denied(413, "Body exceeds the request limit.")
@@ -182,21 +172,9 @@ async def protect(request, call_next):
                 return denied(400, "Invalid JSON.")
             if not isinstance(obj, dict) or obj.get("user_id") != request.state.user_id:
                 return denied(403, "Customer mismatch.")
-    if public and session and (not owner and public_demo.needs_session(request.method, path)):
-        try:
-            public_demo.scope_request(request, path, session, raw)
-        except ValueError:
-            return denied(400, "Invalid demo profile or request.")
     if path != "/api/payment/webhook":
         expensive = (request.method == "POST" and "chat" in path) or "/agents/trigger" in path or "/runtime/retry" in path
-        if public:
-            key = str(session) if session else ip
-            if (limited(("public-total",), 2400)
-                or limited(("public-visitor", key, expensive), 8 if expensive else 180)
-                or (expensive and limited(("public-expensive",), 60))
-                or (path == "/api/admin/agents/trigger" and limited(("public-trigger",), 2))):
-                return denied(429, "Demo request limit reached. Retry shortly.")
-        elif limited((ip, request.state.user_id, expensive), 30 if expensive else 900):
+        if limited((ip, request.state.user_id, expensive), 30 if expensive else 900):
             return denied(429, "Request limit reached. Retry shortly.")
     response = await call_next(request)
     response.headers.update({"X-Content-Type-Options": "nosniff", "Referrer-Policy": "same-origin",

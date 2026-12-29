@@ -65,7 +65,7 @@ export default function BuyersTab() {
     }
   };
 
-  if (buyerMode === 'unavailable') return <p className="glass-panel">AI shoppers are available in local demo and Razorpay test profiles.</p>;
+  if (buyerMode === 'unavailable') return <p className="glass-panel">AI shopper automation is unavailable with live payments.</p>;
   if (!buyerMode) return <p role="status">Connecting to the shopper fleet…</p>;
 
   return (

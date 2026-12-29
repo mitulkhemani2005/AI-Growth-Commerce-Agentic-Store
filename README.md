@@ -10,7 +10,7 @@ From the repository root, use Docker Engine 28 or newer with Docker Compose:
 docker compose up --build -d --wait
 ```
 
-Compose starts Nova and Ollama, and a one-time setup container downloads `qwen3:0.6b` if it is missing. The first run needs internet access and takes longer while the images and model download. The API uses loopback-only demo access and SQLite. Open [API docs](http://127.0.0.1:8000/docs) or check [model readiness](http://127.0.0.1:8000/api/ready). Ollama stays on the private Compose network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+Compose starts Nova and Ollama, and a one-time setup container downloads `qwen3:0.6b` if it is missing. The first run needs internet access and takes longer while the images and model download. The API uses open access and SQLite. Host ports are bound to loopback by default. Open [API docs](http://127.0.0.1:8000/docs) or check [model readiness](http://127.0.0.1:8000/api/ready). Ollama stays on the private Compose network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 ```sh
 docker compose logs ollama-model
@@ -39,22 +39,22 @@ For a durable attachment, declare `shared-ai` as an external network in Ollama's
 
 1. Create a Git-based **Docker Compose** application on the Ollama server. Use the repository root as the base directory, `/compose.coolify.yaml` as the Compose location, and standard Compose deployment mode so Coolify generates proxy routing. Update the Compose location on any existing API-only Coolify deployment before redeploying.
 2. In **Domains**, select service `api` and enter `https://api.example.com:8000`, replacing the hostname with your API domain. Point DNS at the Coolify server. The `:8000` selects the internal port. Outside Coolify, use `https://api.example.com` on the standard HTTPS port. [Coolify Compose domains](https://coolify.io/docs/applications/builds/docker-compose#configure-public-services)
-3. In **Environment Variables**, set the following runtime values. Coolify defaults to `public-demo` when the variable is unset. If an earlier deployment has `NOVA_ACCESS_MODE=server`, change it explicitly. No owner or customer tokens are needed for the portfolio.
+3. In **Environment Variables**, set the runtime values below. The Coolify Compose file fixes access mode to `open` and does not require access tokens.
 
 | Variable | Value |
 | --- | --- |
-| `NOVA_ACCESS_MODE` | `public-demo` |
-| `OLLAMA_BASE_URL` | `http://ollama:11434` on `shared-ai` |
+| `NOVA_ACCESS_MODE` | `open` |
+| `OLLAMA_BASE_URL` | `http://ollama:11434` |
 | `OLLAMA_MODEL` | `qwen3:0.6b` |
-| `FRONTEND_URL` | `https://ai-growth-commerce-agentic-store.vercel.app` by default. Set your exact custom origin if it changes. |
-| `CORS_ORIGINS` | Optional comma-separated list of additional allowed origins. `FRONTEND_URL` is already allowed. |
+| `FRONTEND_URL` | `https://ai-growth-commerce-agentic-store.vercel.app` or your exact frontend origin |
+| `CORS_ORIGINS` | Optional comma-separated additional origins |
 | `AI_ENABLED` / `BACKGROUND_AGENTS_ENABLED` | `true` / `true` |
-| `PAYMENT_MODE` / `BUYER_SIMULATION_ENABLED` | `demo` / `false` |
-| `NOVA_DATABASE_URL` | Empty for the isolated, persistent demo SQLite database |
+| `PAYMENT_MODE` / `BUYER_SIMULATION_ENABLED` | `razorpay` / `false` (replace any old `PAYMENT_MODE=demo` setting) |
+| `NOVA_DATABASE_URL` | Empty for persistent SQLite, or a reachable PostgreSQL DSN |
 
-Public demo mode enforces simulated payments and an isolated SQLite database under `/app/.runtime/public-demo`. It refuses a gateway payment mode or a PostgreSQL URL at startup. Visitors can browse, switch between fictional profiles, chat, place demo orders, inspect Operations and the architecture explorer, and queue limited specialist cycles. Shopping bags, receipts and chat histories are scoped to a randomly generated browser session. Operations exposes a restricted view and visitors cannot edit the store, access raw agent memory, manage credentials, or initiate real payments. Demo sales and stock are shared across visitors. Session IDs are generated in the browser and are never entered as credentials. Avoid entering personal information in chat. The demo accepts up to 5,000 stored profiles. To refresh a full demo, back up the volume and deploy with a fresh volume.
+No access tokens are needed in open mode. Anyone who can reach the API can operate the admin dashboard, change inventory and view customer and order data. Restrict access at your proxy or use server mode before handling real customer data. CORS does not restrict direct API access.
 
-For an authenticated deployment, set `NOVA_ACCESS_MODE=server`, provide a distinct `NOVA_ADMIN_TOKEN` and a `NOVA_CUSTOMER_TOKENS` JSON map of customer IDs to tokens, each at least 32 random characters. Server mode also supports a PostgreSQL DSN. Generate each token separately with `python -c "import secrets; print(secrets.token_urlsafe(32))"` and enter them in the sign-in forms. For protected Razorpay, set `PAYMENT_MODE=razorpay` and supply `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` as runtime secrets. Register the HTTPS webhook at `/api/payment/webhook`. Keep secrets in Coolify. If you need forwarded client IPs or HTTPS scheme inside Nova, set `NOVA_TRUSTED_PROXY_IPS` to the Coolify proxy's IP on the network it uses to reach `api`. Keep the trust list limited to your proxy.
+To enable checkout, set `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET` and `RAZORPAY_WEBHOOK_SECRET` as server-side secrets. Register the HTTPS webhook at `/api/payment/webhook`. Without credentials, the store remains accessible and checkout is unavailable. Live refunds and other admin actions may affect real funds, so protect the deployment before enabling live keys. If needed, set `NOVA_TRUSTED_PROXY_IPS` to the Coolify proxy's IP and trust only that proxy.
 
 4. In the Vercel project's server-side environment, set `NOVA_BACKEND_URL=https://api.example.com` with your API domain and redeploy Vercel. Use the origin without `/api` or `:8000`.
 5. Deploy in Coolify. In **Persistent Storage**, confirm that the volume for `/app/.runtime` stays attached across redeploys. Coolify reads the Dockerfile check on `/api/live` automatically. `/api/ready` checks storage and AI readiness separately and can return `503` during an Ollama outage while the store API stays available. [Coolify health checks](https://coolify.io/docs/applications/builds/docker-compose#health-checks)
@@ -66,10 +66,9 @@ curl -fsS https://api.example.com/api/live
 curl -fsS https://api.example.com/api/health
 curl -fsS https://api.example.com/api/ready
 curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/health
-curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/inventory
 ```
 
-`/api/live` returns `alive: true`. In the default Coolify configuration, `/api/health` reports `access_mode: public-demo` and `payment_mode: demo`. Once Ollama is ready, `ai_ready` is true and `/api/ready` reports `ready: true`. The Vercel requests should return JSON without sign-in. Open the storefront, Operations, and How it works to verify the browser flow. On the server, verify Docker DNS and Ollama from the API container without opening a host port:
+`/api/live` returns `alive: true`. Once Ollama is ready, `/api/health` reports `ai_ready: true` and `/api/ready` reports `ready: true`. The Vercel request should return the same JSON health response. On the server, verify Docker DNS and Ollama from the API container without opening a host port:
 
 ```sh
 docker exec YOUR_NOVA_API_CONTAINER python -c 'from backend.ollama_loader import get_base_host, get_available_models; print(get_base_host(), get_available_models())'
@@ -196,7 +195,9 @@ SQLite is the default. The first local demo uses a copy of the repository’s JS
 
 ## Access and payments
 
-Default local mode is for a trusted loopback demo. An optional `NOVA_ADMIN_TOKEN` protects Operations and Office. Coolify uses `public-demo` by default for a token-free portfolio. For protected use, configure `NOVA_ACCESS_MODE=server` and the owner and customer tokens described above. Keep values out of Git and browser build variables. The native launcher binds to loopback. Public demo limits are enforced in the single API process. Use proxy-level rate limits and TLS for public exposure, and keep one API replica with the SQLite volume. Review publicly visible aggregates and back up the demo volume if you need its history.
+Open access is the default. Storefront profiles and Operations are available without sign-in. Visitors share the store's data and can modify it through the admin API. Use a trusted network or an authenticating reverse proxy. For built-in protection with `compose.yaml` or a native deployment, set `NOVA_ACCESS_MODE=server`, a unique `NOVA_ADMIN_TOKEN` and `NOVA_CUSTOMER_TOKENS` as a JSON object mapping user IDs to unique random tokens of at least 32 characters. Generate each with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. The frontend then presents the corresponding sign-in forms. Keep tokens out of Git and browser build variables.
+
+Payment verification, webhook signatures and server-side credential protection remain enabled. Live payment mode does not run synthetic shopper payments or allow test-store resets. For local payment testing only, explicitly set `PAYMENT_MODE=demo` or use the Razorpay test profile.
 
 ### Test Razorpay with customer approval
 

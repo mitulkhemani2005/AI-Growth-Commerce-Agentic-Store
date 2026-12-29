@@ -37,16 +37,15 @@ test('proxy forwards checkout JSON and backend validation failures', async t => 
   assert.equal(res.code, 422);
 });
 
-test('proxy forwards anonymous demo, chat and idempotency headers', async t => {
+test('proxy preserves chat sessions and checkout idempotency keys', async t => {
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
-    assert.equal(options.headers['x-nova-demo-session'], 'visitor-id');
     assert.equal(options.headers['x-nova-chat-session'], 'chat-id');
     assert.equal(options.headers['idempotency-key'], 'checkout-id');
     return Response.json({ ok: true });
   });
   const res = response();
   await handler({ url: '/api/payment/create-order', method: 'POST', headers: {
-    'x-nova-demo-session': 'visitor-id', 'x-nova-chat-session': 'chat-id', 'idempotency-key': 'checkout-id',
+    'x-nova-chat-session': 'chat-id', 'idempotency-key': 'checkout-id'
   }, body: {} }, res);
   assert.equal(res.code, 200);
 });

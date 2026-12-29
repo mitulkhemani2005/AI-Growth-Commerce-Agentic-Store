@@ -37,9 +37,6 @@ class CartManager:
         users = self._read_users()
         user = next((u for u in users if u["user_id"] == user_id), None)
         if user is None:
-            from backend import access
-            if access.public_mode():
-                return {"success": False, "error": "Add a demo product before applying a coupon."}
             user = {"user_id": user_id, "cart": []}
             users.append(user)
         user.update(coupon=code, coupon_percent=offers[code])
@@ -52,18 +49,6 @@ class CartManager:
             if u.get("user_id") == user_id:
                 return u
         return None
-
-    @serialized
-    def ensure_demo_profile(self, user_id, name, address):
-        users = self._read_users()
-        if any(user["user_id"] == user_id for user in users):
-            return True
-        if len(users) >= 5000:
-            return False
-        users.append({"user_id": user_id, "name": name, "email": "", "shipping_address": address,
-                      "auto_pay_enabled": False, "cart": []})
-        self._write_users(users)
-        return True
 
     async def get_user_async(self, user_id: str) -> Optional[Dict[str, Any]]:
         return await asyncio.to_thread(self.get_user, user_id=user_id)
@@ -150,16 +135,6 @@ class CartManager:
                 "success": False,
                 "error": f"'{target_prod['PRODUCT_NAME']}' is currently out of stock."
             }
-
-        from backend import access, public_demo
-        if access.public_mode():
-            current = self.get_cart(user_id)
-            existing = sum(item["quantity"] for item in current["items"] if item["id"] == target_prod["id"])
-            if existing + quantity > 5 or current["item_count"] + quantity > 20:
-                return {"success": False, "error": "Demo bags are limited to 5 per product and 20 items total."}
-            profile = next((key for key in public_demo.PROFILES if user_id.endswith("_" + key)), None)
-            if not profile or not self.ensure_demo_profile(user_id, public_demo.PROFILES[profile], public_demo.ADDRESS):
-                return {"success": False, "error": "The demo profile is unavailable. Please try again after maintenance."}
 
         users = self._read_users()
         user_idx = None

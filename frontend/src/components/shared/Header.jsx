@@ -5,14 +5,14 @@ import { useStore } from '../../context/StoreContext';
 export default function Header({ currentView, setCurrentView }) {
   const { cart, currentUser, serviceStatus, setIsCartOpen, setIsOrdersOpen, setIsUserModalOpen } = useStore();
   return <>
-    <div className="announcement"><span>Thoughtfully selected. Intelligently managed.</span><span>{serviceStatus?.razorpay_test ? 'Razorpay test mode · No real charges' : serviceStatus?.payment_mode === 'razorpay' ? 'Razorpay checkout' : 'Demo workspace · Payments are simulated'}</span></div>
+    <div className="announcement"><span>Thoughtfully selected. Intelligently managed.</span><span>{!serviceStatus ? 'Commerce workspace' : serviceStatus.razorpay_test ? 'Razorpay test mode · No real charges' : serviceStatus.payment_mode === 'razorpay' ? (serviceStatus.payment_configured === false ? 'Payments unavailable' : 'Razorpay checkout') : 'Simulated payments'}</span></div>
     <header className="site-header">
       <button className="brand" onClick={() => setCurrentView('store')} aria-label="Nova home"><span className="brand-symbol">✳</span>nova<span className="brand-period">.</span></button>
       <nav className="main-nav" aria-label="Main navigation">
         <button className={currentView === 'store' ? 'selected' : ''} onClick={() => setCurrentView('store')}>The collection</button>
         <button className={currentView === 'admin' ? 'selected' : ''} onClick={() => setCurrentView('admin')}><LayoutGrid size={15} />Operations</button>
         <button className={currentView === 'system' ? 'selected' : ''} onClick={() => setCurrentView('system')}>How it works</button>
-        {serviceStatus?.access_mode !== 'public-demo' && <a href="/office/">Agent office<ArrowUpRight size={13} /></a>}
+        <a href="/office/">Agent office<ArrowUpRight size={13} /></a>
       </nav>
       <div className="header-actions">
         <span className={`connection-pill ${serviceStatus?.background_agents_enabled ? 'online' : ''}`}><i />{serviceStatus?.background_agents_enabled ? 'Agents online' : serviceStatus ? 'Store online' : 'Connecting'}</span>

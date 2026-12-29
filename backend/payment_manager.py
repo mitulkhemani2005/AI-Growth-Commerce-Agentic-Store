@@ -64,6 +64,12 @@ class PaymentManager:
     def get_public_key_id(self) -> str:
         return self.key_id if self.mode == "razorpay" else ""
 
+    def get_dashboard_info(self) -> Dict[str, Any]:
+        """Return connection status without exposing server-side credentials."""
+        return {"mode": self.mode, "configured": self.mode == "demo" or self.client is not None,
+                "test_mode": RAZORPAY_TEST or self.key_id.startswith("rzp_test_"),
+                "dashboard_url": "https://dashboard.razorpay.com/"}
+
     @serialized
     def create_order(self, amount_in_usd_or_inr: float, receipt_id: str, currency: str = "INR", *, ap2_transaction=None) -> Dict[str, Any]:
         if not math.isfinite(amount_in_usd_or_inr) or amount_in_usd_or_inr <= 0 or currency != "INR":

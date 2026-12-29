@@ -7,7 +7,6 @@ export const USERS = [
   { id: 'user_alex', name: 'Alex Rivera', initials: 'AR', email: 'alex.rivera@growthcommerce.ai', address: '742 Evergreen Terrace, San Francisco, CA' },
   { id: 'user_sarah', name: 'Sarah Chen', initials: 'SC', email: 'sarah.chen@techventures.io', address: '102 Innovation Park, Silicon Hub, Bengaluru' }
 ];
-const DEMO_USERS = USERS.map(user => ({ ...user, email: '', address: 'Demo delivery address' }));
 
 // Polling interval for the storefront (8s is plenty — agent cycles run every 15-30s)
 const STORE_POLL_INTERVAL_MS = 8000;
@@ -141,7 +140,6 @@ export function StoreProvider({ children }) {
     async function start() {
       const status = await api.getHealth().catch(() => null);
       setServiceStatus(status);
-      if (status?.access_mode === 'public-demo') setCurrentUser(DEMO_USERS[0]);
       const tasks = [refreshCatalog(), refreshPaymentConfig()];
       if (status?.access_mode === 'server') {
         const profile = await api.getSession().catch(() => null);
@@ -175,7 +173,6 @@ export function StoreProvider({ children }) {
   return (
     <StoreContext.Provider value={{
       currentUser,
-      profiles: serviceStatus?.access_mode === 'public-demo' ? DEMO_USERS : USERS,
       switchUser,
       catalog,
       refreshCatalog,

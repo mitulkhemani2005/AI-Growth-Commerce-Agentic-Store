@@ -11,20 +11,9 @@ const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
 // This prevents React StrictMode, concurrent polls, and component remounts from
 // hammering the backend with duplicate requests.
 const _inFlight = new Map();
+let accessMode = null;
 const NOVA_CHAT_SESSION = 'X-Nova-Chat-Session';
 const NOVA_CHAT_KEY = 'novaChatSession:';
-const DEMO_SESSION_KEY = 'novaDemoSession';
-let accessMode = null;
-
-function demoSession() {
-  if (typeof sessionStorage === 'undefined') return null;
-  let id = sessionStorage.getItem(DEMO_SESSION_KEY);
-  if (!id) {
-    id = crypto.randomUUID();
-    sessionStorage.setItem(DEMO_SESSION_KEY, id);
-  }
-  return id;
-}
 
 export const novaChatSessionKey = userId => NOVA_CHAT_KEY + userId;
 
@@ -43,10 +32,11 @@ async function apiRequest(endpoint, options = {}) {
   const url = `${API_BASE}${endpoint}`;
   const method = (options.method || 'GET').toUpperCase();
 
-  const owner = endpoint.startsWith('/api/admin') || endpoint.startsWith('/api/v1/office');
-  const token = endpoint === '/api/health' || !accessMode || accessMode === 'public-demo' || typeof sessionStorage === 'undefined' ? null : sessionStorage.getItem(owner ? 'novaAdminToken' : 'novaCustomerToken');
-  const visitor = accessMode === 'public-demo' ? demoSession() : null;
-  const cacheKey = JSON.stringify([url, token, visitor, options.headers?.[NOVA_CHAT_SESSION]]);
+  const owner = endpoint.startsWith('/api/admin') || endpoint.startsWith('/api/v1/office') ||
+    ['/api/settings', '/api/simulation/failure-test', '/api/payment/dashboard-info'].some(path => endpoint.split('?')[0] === path);
+  const token = !['server', 'local'].includes(accessMode) || typeof sessionStorage === 'undefined'
+    ? null : sessionStorage.getItem(owner ? 'novaAdminToken' : 'novaCustomerToken');
+  const cacheKey = JSON.stringify([url, token, options.headers?.[NOVA_CHAT_SESSION]]);
   // Dedup only idempotent GET requests
   if (method === 'GET' && _inFlight.has(cacheKey)) {
     return _inFlight.get(cacheKey);
@@ -59,7 +49,6 @@ async function apiRequest(endpoint, options = {}) {
       'Content-Type': 'application/json',
       ...(token
         ? { Authorization: `Bearer ${token}` } : {}),
-      ...(visitor ? { 'X-Nova-Demo-Session': visitor } : {}),
       ...options.headers
     }
   };
@@ -124,7 +113,7 @@ export const api = {
   releaseCheckout: (ref,user) => apiRequest('/api/payment/release/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user),{method:'POST'}),
   getHealth: async () => {
     const status = await apiRequest('/api/health');
-    accessMode = status.access_mode;
+    accessMode = status.access_mode || null;
     return status;
   },
   getJobs: () => apiRequest('/api/admin/jobs'),
