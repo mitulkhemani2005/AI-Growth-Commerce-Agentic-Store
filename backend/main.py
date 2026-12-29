@@ -41,7 +41,7 @@ from backend.admin_agents import (
     refund_manager_agent
 )
 from backend.background_workers import background_worker
-from backend.ollama_loader import ensure_ollama_ready, unload_model_from_vram
+from backend.ollama_loader import ensure_ollama_ready, unload_model_from_vram, uses_host_ollama
 from backend.llm_runtime import gpu_status, configured_model
 from backend.agent_tasks import task_manager
 from backend.observability import observability_manager
@@ -49,6 +49,8 @@ from backend.policy_engine import validate_policy
 from backend.idempotency import idempotency_manager
 from backend.agents.upsell_agent import UpsellAgent
 from backend.agents.campaign_orchestrator import CampaignOrchestrator
+
+MODEL_UNAVAILABLE = "Local model unavailable. Check that Ollama is running and the configured model is installed."
 
 # Initialize specialized intelligence agents
 upsell_agent = UpsellAgent(inventory_manager=inventory_manager)
@@ -68,18 +70,15 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(sync_controls)
     app.openapi()
     app.state.manual_tasks = set()
-    app.state.ai_ready = False
+    ai_ready = False
     if AI_ENABLED:
-        app.state.ai_ready = await asyncio.to_thread(ensure_ollama_ready)
-        os.environ["AI_RUNTIME_AVAILABLE"] = str(app.state.ai_ready).lower()
-    app.state.runtime_error = None
-    if AI_ENABLED and not app.state.ai_ready:
-        app.state.runtime_error = f"Configured model {configured_model()} is not fully GPU-resident. Agent inference is blocked."
+        ai_ready = await asyncio.to_thread(ensure_ollama_ready)
+        os.environ["AI_RUNTIME_AVAILABLE"] = str(ai_ready).lower()
     if not external() and BACKGROUND_AGENTS_ENABLED:
         background_worker.start()
-    if app.state.runtime_error:
+    if AI_ENABLED and not ai_ready:
         from backend.admin_agents import log_agent_action
-        log_agent_action("Nova Runtime", "GPU readiness blocked", app.state.runtime_error)
+        log_agent_action("Nova Runtime", "Local model unavailable", MODEL_UNAVAILABLE)
     if database.ENABLED and not external():
         app.state.manual_tasks.add(asyncio.create_task(consume()))
     app.state.manual_tasks.add(asyncio.create_task(chat_sessions.expire_idle_customer_sessions()))
@@ -92,7 +91,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*app.state.manual_tasks, return_exceptions=True)
         if background_worker._task:
             await asyncio.gather(background_worker._task, *background_worker._cycles.values(), return_exceptions=True)
-        if AI_ENABLED:
+        if AI_ENABLED and not uses_host_ollama():
             await asyncio.to_thread(unload_model_from_vram, configured_model())
 
 app = FastAPI(title="Nova: Agentic AI Store", version="1.0.0", lifespan=lifespan)
@@ -115,12 +114,13 @@ app.include_router(settlement_router)
 
 @app.get("/api/health")
 def health():
-    gpu = gpu_status() if AI_ENABLED else {"model": configured_model(), "gpu_resident": False, "processor": "Disabled"}
-    return {"status": "ok" if not AI_ENABLED or gpu["gpu_resident"] else "degraded", "name": "Nova",
-            "payment_mode": PAYMENT_MODE, "razorpay_test": RAZORPAY_TEST, "access_mode": "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": gpu["gpu_resident"],
+    gpu = gpu_status() if AI_ENABLED else {"model": configured_model(), "loaded": False, "gpu_resident": False, "processor": "Disabled"}
+    ai_ready = gpu["loaded"]
+    return {"status": "ok" if not AI_ENABLED or ai_ready else "degraded", "name": "Nova",
+            "payment_mode": PAYMENT_MODE, "razorpay_test": RAZORPAY_TEST, "access_mode": "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": ai_ready,
             "background_agents_enabled": background_worker._running, "gpu": gpu,
             "store_reset_available": access.store_reset_available(),
-            "runtime_error": getattr(app.state, "runtime_error", None),
+            "runtime_error": MODEL_UNAVAILABLE if AI_ENABLED and not ai_ready else None,
             "frontend_url": os.getenv("FRONTEND_URL", "http://127.0.0.1:5173")}
 
 
@@ -134,9 +134,7 @@ async def retry_runtime():
     if not AI_ENABLED:
         raise HTTPException(status_code=409, detail="Enable AI_ENABLED in .env and restart the API.")
     ready = await asyncio.to_thread(ensure_ollama_ready, configured_model())
-    app.state.ai_ready = ready
     os.environ["AI_RUNTIME_AVAILABLE"] = str(ready).lower()
-    app.state.runtime_error = None if ready else "GPU readiness failed. Check the configured local model and available VRAM."
     if ready and BACKGROUND_AGENTS_ENABLED and not external():
         background_worker.start()
     return {"success": ready, **health()}

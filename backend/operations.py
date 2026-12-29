@@ -50,7 +50,7 @@ def ready():
             database.execute("SELECT 1")
     if external() and time.time() - state.get().get("heartbeat", 0) > 20:
         raise HTTPException(503, "Worker heartbeat is stale.")
-    if AI_ENABLED and not gpu_status().get("gpu_resident"):
+    if AI_ENABLED and not gpu_status()["loaded"]:
         raise HTTPException(503, "Local model unavailable.")
     return {"ready": True, "storage": database.engine()}
 
@@ -73,12 +73,12 @@ def system_overview(days: int = 7):
     for p in products:
         stock[p.get("PRODUCT_TYPE", "Other")] += int(p["STOCK_REMAINING"])
     fleet = fleet_status()
-    gpu = gpu_status() if AI_ENABLED else {}
+    gpu = gpu_status() if AI_ENABLED else {"processor": "Disabled"}
     inference = gpu.get("inference", {})
     return {"timestamp": now.isoformat(), "model": configured_model(), "payment_mode": PAYMENT_MODE,
             "engine": database.engine(), "worker": "external" if external() else "embedded",
             "running": fleet["is_running_24_7"], "gpu": bool(gpu.get("gpu_resident")), "ai_enabled": AI_ENABLED,
-            "gpu_percent": gpu.get("gpu_percent", 0), "guardrails": totals(),
+            "gpu_percent": gpu.get("gpu_percent", 0), "processor": gpu["processor"], "guardrails": totals(),
             "inference": {k: inference.get(k, 0) for k in ("completed", "failed", "waiting", "last_queue_ms", "rejected")},
             "orders": [{"date": day, "count": counts[day]} for day in days_list],
             "statuses": dict(status), "holds": len(active()), "products": len(products), "stock": dict(stock),

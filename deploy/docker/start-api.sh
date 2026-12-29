@@ -1,0 +1,14 @@
+#!/bin/sh
+set -eu
+
+if [ "${NOVA_ACCESS_MODE:-local}" = "server" ]; then
+    set -- --proxy-headers --forwarded-allow-ips 127.0.0.1
+else
+    case "${NOVA_BIND_IP:-127.0.0.1}" in
+        127.0.0.1|::1) ;;
+        *) echo 'Set NOVA_ACCESS_MODE=server before publishing Nova beyond loopback.' >&2; exit 1 ;;
+    esac
+    set -- --no-proxy-headers
+fi
+
+exec python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1 "$@"

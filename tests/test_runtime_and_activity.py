@@ -1,37 +1,76 @@
+import json
 import time
 
+import httpx
 import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
-from backend import ollama_loader
+from backend import llm_runtime, ollama_loader
 from backend.admin_agents import log_agent_action, get_agent_logs
 
 
-def test_gpu_model_matching_never_accepts_another_parameter_size(monkeypatch):
-    monkeypatch.setattr(ollama_loader, "get_running_vram_models", lambda host=None: [
-        {"name": "qwen2.5:0.5b", "size": 500, "size_vram": 500}
-    ])
-    assert ollama_loader.model_is_fully_gpu_resident("qwen2.5:0.5b")
-    assert not ollama_loader.model_is_fully_gpu_resident("qwen2.5:7b")
+def test_docker_uses_the_host_loopback_ollama(monkeypatch):
+    monkeypatch.setenv("NOVA_USE_HOST_OLLAMA", "true")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434/v1/")
+    assert ollama_loader.get_base_host() == "http://host.docker.internal:11434"
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://off-machine.invalid:11434")
+    with pytest.raises(RuntimeError, match="Only a loopback Ollama endpoint"):
+        ollama_loader.get_base_host()
 
 
-@pytest.mark.parametrize("vram", [0, 499])
-def test_partial_or_cpu_model_is_not_ready(monkeypatch, vram):
-    monkeypatch.setattr(ollama_loader, "get_running_vram_models", lambda host=None: [
+def test_unavailable_host_ollama_is_not_started_by_nova(monkeypatch):
+    monkeypatch.setenv("NOVA_USE_HOST_OLLAMA", "true")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
+    monkeypatch.setattr(ollama_loader, "get_running_models", lambda host=None: [])
+    monkeypatch.setattr(ollama_loader, "is_ollama_running", lambda: False)
+    monkeypatch.setattr(ollama_loader, "start_ollama_daemon", lambda: pytest.fail("Host Ollama is managed outside Nova"))
+    assert not ollama_loader.ensure_ollama_ready("test:local")
+
+
+def test_docker_shutdown_keeps_host_model_loaded(monkeypatch):
+    monkeypatch.setenv("NOVA_USE_HOST_OLLAMA", "true")
+    monkeypatch.setenv("AI_RUNTIME_AVAILABLE", "true")
+    monkeypatch.setattr("backend.main.AI_ENABLED", True)
+    monkeypatch.setattr("backend.main.ensure_ollama_ready", lambda: True)
+    monkeypatch.setattr("backend.main.unload_model_from_vram", lambda *_: pytest.fail("Host model must stay loaded"))
+    with TestClient(app) as client:
+        assert client.get("/api/live").status_code == 200
+
+
+@pytest.mark.parametrize(("vram", "processor"), [(500, "100% GPU"), (250, "GPU + CPU"), (0, "100% CPU")])
+def test_local_model_is_ready_on_gpu_mixed_or_cpu(monkeypatch, vram, processor):
+    monkeypatch.setenv("OLLAMA_MODEL", "qwen2.5:0.5b")
+    monkeypatch.setattr("backend.main.AI_ENABLED", True)
+    monkeypatch.setattr("backend.operations.AI_ENABLED", True)
+    monkeypatch.setattr(ollama_loader, "get_running_models", lambda host=None: [
         {"name": "qwen2.5:0.5b", "size": 500, "size_vram": vram}
     ])
-    assert not ollama_loader.model_is_fully_gpu_resident("qwen2.5:0.5b")
+    monkeypatch.setattr(ollama_loader, "preload_model", lambda *_: pytest.fail("Should reuse the loaded model"))
+
+    assert ollama_loader.ensure_ollama_ready()
+    assert ollama_loader.get_loaded_model("qwen2.5:7b") is None
+    client = TestClient(app)
+    health = client.get("/api/health").json()
+    assert health["status"] == "ok"
+    assert health["ai_ready"] and health["runtime_error"] is None
+    assert health["gpu"]["processor"] == processor
+    assert health["gpu"]["gpu_resident"] is (vram == 500)
+    assert health["gpu"]["gpu_percent"] == vram / 5
+    assert client.get("/api/ready").status_code == 200
+    assert client.get("/api/system/overview").json()["processor"] == processor
 
 
 def test_missing_configured_model_does_not_load_an_alternative(monkeypatch):
+    monkeypatch.setattr(ollama_loader, "get_running_models", lambda host=None: [])
     monkeypatch.setattr(ollama_loader, "is_ollama_running", lambda: True)
     monkeypatch.setattr(ollama_loader, "get_available_models", lambda: ["qwen2.5:0.5b"])
-    monkeypatch.setattr(ollama_loader, "preload_model_in_vram", lambda *_: pytest.fail("Unexpected model load"))
+    monkeypatch.setattr(ollama_loader, "preload_model", lambda *_: pytest.fail("Unexpected model load"))
     assert not ollama_loader.ensure_ollama_ready("qwen2.5:7b")
 
 
-def test_unverified_preload_is_rejected_and_unloaded(monkeypatch):
+@pytest.mark.parametrize("loaded", [False, True])
+def test_preload_uses_automatic_placement_and_checks_the_loaded_model(monkeypatch, loaded):
     class Response:
         status = 200
 
@@ -41,21 +80,44 @@ def test_unverified_preload_is_rejected_and_unloaded(monkeypatch):
         def __exit__(self, *args):
             pass
 
-    unloaded = []
-    monkeypatch.setattr(ollama_loader.urllib.request, "urlopen", lambda *a, **kw: Response())
-    monkeypatch.setattr(ollama_loader, "get_running_vram_models", lambda host=None: [])
-    monkeypatch.setattr(ollama_loader, "unload_model_from_vram", lambda name, host: unloaded.append(name))
-    assert not ollama_loader.preload_model_in_vram("qwen2.5:0.5b")
-    assert unloaded == ["qwen2.5:0.5b"]
+    def generate(request, **kwargs):
+        payload = json.loads(request.data)
+        assert payload["model"] == "qwen2.5:0.5b"
+        assert payload["keep_alive"] == -1
+        assert "num_gpu" not in payload["options"]
+        return Response()
+
+    monkeypatch.setattr(ollama_loader.urllib.request, "urlopen", generate)
+    monkeypatch.setattr(ollama_loader, "get_running_models", lambda host=None: [
+        {"name": "qwen2.5:0.5b", "size": 500, "size_vram": 0}
+    ] if loaded else [])
+    assert ollama_loader.preload_model("qwen2.5:0.5b") is loaded
 
 
-def test_cpu_residency_prevents_an_inference_request(monkeypatch):
-    from backend import llm_runtime
-    monkeypatch.setattr(llm_runtime, "configured_model", lambda: "test:local")
-    monkeypatch.setattr(llm_runtime, "model_is_fully_gpu_resident", lambda model: False)
+def test_cpu_model_can_complete_inference(monkeypatch):
+    monkeypatch.setenv("OLLAMA_MODEL", "test:local")
+    monkeypatch.setattr(ollama_loader, "get_running_models", lambda host=None: [
+        {"name": "test:local", "size": 500, "size_vram": 0}
+    ])
+
+    def chat(request):
+        assert request.url.path == "/api/chat"
+        payload = json.loads(request.content)
+        assert payload["model"] == "test:local"
+        assert "num_gpu" not in payload["options"]
+        return httpx.Response(200, json={"model": "test:local", "message": {"role": "assistant", "content": "Ready"}})
+
+    client = httpx.Client(transport=httpx.MockTransport(chat))
+    monkeypatch.setattr(llm_runtime.httpx, "Client", lambda **kw: client)
+    response = llm_runtime.complete_chat(model="test:local", messages=[{"role": "user", "content": "Hello"}])
+    assert response.choices[0].message.content == "Ready"
+
+
+def test_unavailable_model_prevents_an_inference_request(monkeypatch):
+    monkeypatch.setenv("OLLAMA_MODEL", "test:local")
     monkeypatch.setattr(llm_runtime, "ensure_ollama_ready", lambda model: False)
-    monkeypatch.setattr(llm_runtime.httpx, "Client", lambda **kw: pytest.fail("CPU model must not receive inference"))
-    with pytest.raises(RuntimeError, match="CPU/RAM inference is blocked"):
+    monkeypatch.setattr(llm_runtime.httpx, "Client", lambda **kw: pytest.fail("Unavailable model must not receive inference"))
+    with pytest.raises(RuntimeError, match="Configured local model 'test:local' is unavailable"):
         llm_runtime.complete_chat(model="test:local", messages=[])
 
 

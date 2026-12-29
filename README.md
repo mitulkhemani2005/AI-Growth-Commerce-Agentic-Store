@@ -1,6 +1,30 @@
 # Nova
 
-Nova is a local agentic commerce application with a separate React frontend, FastAPI API, seven autonomous specialist agents, synthetic shoppers, and a GPU-backed Ollama model.
+Nova is a local agentic commerce application with a separate React frontend, FastAPI API, seven autonomous specialist agents, synthetic shoppers, and an Ollama model with GPU acceleration and CPU fallback.
+
+## Deploy with Docker
+
+On Docker Desktop, start Ollama on the same machine at `http://localhost:11434` and install the configured model with `ollama pull qwen3:0.6b` if needed. The Docker environment keeps `OLLAMA_BASE_URL=http://localhost:11434`. Nova reaches that host service through `host.docker.internal`, so Ollama keeps its existing models and GPU or CPU settings. [Docker Desktop host networking](https://docs.docker.com/desktop/features/networking/networking-how-tos/#connect-a-container-to-a-service-on-the-host)
+
+From the project root, build Nova and initialize its SQLite store from the catalog seed.
+
+```sh
+docker compose --env-file .env.docker.example up --build -d --wait
+```
+
+If you already started the earlier stack with a bundled Ollama, run `docker compose --env-file .env.docker.example down --remove-orphans` before switching to the host. Keep the same Compose project name and env file to reuse `nova-data`.
+
+Open the [storefront](http://127.0.0.1:8080/), [Operations](http://127.0.0.1:8080/admin), [Agent Office](http://127.0.0.1:8080/office/), or [API docs](http://127.0.0.1:8080/docs). Use [`/api/ready`](http://127.0.0.1:8080/api/ready) for deployment checks and `/api/live` for process health. Check model placement with `ollama ps` on the host. The published web port defaults to `127.0.0.1:8080`. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+
+For a deployment that runs Ollama inside Docker, add `compose.ollama.yaml`. This works with Docker Engine 28 or newer and downloads the chosen model to the `ollama-models` volume. To grant the managed container NVIDIA GPU access, also add `-f compose.gpu.yaml` with Docker Compose 2.30 or newer. [Docker GPU support](https://docs.docker.com/compose/how-tos/gpu-support/)
+
+```sh
+docker compose --env-file .env.docker.example -f compose.yaml -f compose.ollama.yaml up --build -d --wait
+```
+
+Copy `.env.docker.example` to `.env.docker` for deployment settings, then pass `--env-file .env.docker` to Compose. For remote access, set `NOVA_ACCESS_MODE=server` and configure a distinct owner token and customer tokens using the [Access and payments](#access-and-payments) settings. Put a trusted HTTPS reverse proxy in front of Nova and set `FRONTEND_URL` to the public HTTPS address. Set `NOVA_FRONTEND_PORT` if the default port is taken. Leave `NOVA_DATABASE_URL` empty for SQLite or set it to a reachable PostgreSQL DSN.
+
+The `nova-data` volume stores Nova's runtime state. `docker compose --env-file .env.docker down` stops the base stack and keeps that volume. Back up `nova-data` while the stack is stopped. Use a separate Compose project for Razorpay Test Mode. If you need its automated test buyers, set `NOVA_DOCKER_API_TARGET=api-browser` to include Node and Playwright Chromium. Demo checkout works with the default image.
 
 ## Start the project
 
@@ -70,15 +94,15 @@ PAYMENT_MODE=demo
 FRONTEND_URL=http://127.0.0.1:5173
 ```
 
-Each process uses the configured `OLLAMA_MODEL` and a single inference lane. Startup and inference verify exact model identity and full GPU residency using Ollama's `/api/ps`. A missing model, unverified residency, or partial CPU offload blocks inference; another model is never silently substituted. The API stays available and exposes the reason if GPU readiness fails. Use **Load model on GPU** in Operations to retry readiness.
+Each process uses the configured `OLLAMA_MODEL` and a single inference lane. Ollama uses a compatible GPU when available, can split the model between GPU and CPU when VRAM is limited, and falls back to CPU when needed. Nova checks that Ollama has loaded the configured model before running inference. If the local model is unavailable, the store API stays up and Operations offers **Retry model load**.
 
 Qwen 3 0.6B uses native Ollama tool calling. The server validates the requested tool and its arguments before executing a lookup, then sends the customer-visible result to the model to write the store chat reply. If the model cannot produce a usable final reply, the server displays the verified lookup directly. The catalog and permission checks remain authoritative.
 
 The Operations dashboard shows model name, VRAM bytes, processor placement, completed inference requests, agent states, and session cycle counts. The **Live activity** view refreshes every two seconds and includes start, completion, error, audit, and shopper events. Inter-agent messages can be included with the Messages checkbox. Activity is saved to the active store. The most recent 500 log entries are retained.
 
-Ollama's `ollama ps` should show `100% GPU`. This indicates the model is wholly GPU-resident; the Python server and normal host-side runtime still use system memory. See [Ollama's GPU verification documentation](https://docs.ollama.com/faq#how-can-i-tell-if-my-model-was-loaded-onto-the-gpu).
+Run `ollama ps` to check where the model is loaded. The **Processor** column reports `100% GPU`, `100% CPU`, or a split between the two. [Ollama processor documentation](https://docs.ollama.com/faq#how-can-i-tell-if-my-model-was-loaded-onto-the-gpu)
 
-A larger model can be selected by installing it and changing `OLLAMA_MODEL`, then restarting the backend. It must fit fully in the available VRAM. The small default model is sufficient to run local inference but has limited reasoning quality; catalog discovery is therefore grounded in actual product categories and budget filters instead of trusting unrelated model recommendations.
+A larger model can be selected by installing it and changing `OLLAMA_MODEL`, then restarting the backend. Larger models may need more system memory and run more slowly on CPU. Catalog discovery uses actual product categories and budget filters to account for the small default model's limited reasoning ability.
 
 ## Shopping and management
 
@@ -106,8 +130,8 @@ SQLite is the default. The first local demo uses a copy of the repository’s JS
 - Set `NOVA_DATABASE_URL` to a dedicated PostgreSQL connection string for PostgreSQL. Leave it empty for SQLite. Both use the schema in `backend/schema.sql`. The first startup imports missing collections and verifies their contents. Existing SQL records take precedence on restart.
 - Orders, users, inventory and payment intents are keyed entities with JSON bodies and indexed fields. Agent state and other collections use JSON documents. The ledger records integer paise. Some operations still read whole collections and serialize writes. Measure before scaling.
 - Stop writers before backing up or restoring. Preserve the complete runtime directory and, for PostgreSQL, take a database backup with `pg_dump`. Restore to an isolated directory or database and compare stock, order counts and treasury before switching over. Changing the DSN alone does not move data between SQL databases. `NOVA_STORAGE=json` is a legacy local test adapter without SQL transaction guarantees.
-- Keep the default single-process setup for local use. To run the worker separately, set `NOVA_WORKER_MODE=external` for both processes, start exactly one `python -m backend.worker` and one API with the same database and runtime path. Job claims have a five-minute lease and five attempts. Delivery is at least once. Review side effects before retrying. Each process has independent model admission and rate limits. Use the embedded mode for a single shared GPU lane.
-- `/api/live` reports process liveness. `/api/ready` checks SQL connectivity, the external heartbeat when enabled, and GPU readiness when AI is enabled. `/api/admin/jobs` lists outstanding jobs and `POST /api/admin/jobs/{id}/retry` requeues a failed job.
+- Keep the default single-process setup for local use. To run the worker separately, set `NOVA_WORKER_MODE=external` for both processes, start exactly one `python -m backend.worker` and one API with the same database and runtime path. Job claims have a five-minute lease and five attempts. Delivery is at least once. Review side effects before retrying. Each process has independent model admission and rate limits. Use the embedded mode for a single shared inference lane.
+- `/api/live` reports process liveness. `/api/ready` checks SQL connectivity, the external heartbeat when enabled, and local model readiness when AI is enabled. `/api/admin/jobs` lists outstanding jobs and `POST /api/admin/jobs/{id}/retry` requeues a failed job.
 
 ## Access and payments
 

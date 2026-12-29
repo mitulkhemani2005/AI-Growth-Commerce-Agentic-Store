@@ -40,6 +40,7 @@ ENV/
 .env.local
 .env.production
 .env.staging
+.env.docker
 *.key
 *.pem
 *.p12

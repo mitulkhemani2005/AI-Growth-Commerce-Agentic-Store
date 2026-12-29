@@ -36,3 +36,8 @@
 .order-payment-refs{display:grid;gap:.4rem;margin:.45rem 0;color:#526854;font-size:.73rem}
 .order-payment-refs dt{font-weight:700}
 .order-payment-refs dd{margin:0;overflow-wrap:anywhere;max-width:24ch;font-family:monospace;color:var(--text-primary)}
+
+.runtime-panel .status-pill.success,.sidebar-runtime .status-pill.success{color:#456138}
+.runtime-model>div,.sidebar-runtime small,.ops-system-line>span{min-width:0;overflow-wrap:anywhere}
+.runtime-panel dd{color:#53684a;font-variant-numeric:tabular-nums}
+.runtime-panel>.button{min-height:44px}
