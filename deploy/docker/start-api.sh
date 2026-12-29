@@ -2,7 +2,7 @@
 set -eu
 
 if [ "${NOVA_ACCESS_MODE:-local}" = "server" ]; then
-    set -- --proxy-headers --forwarded-allow-ips 127.0.0.1
+    set -- --proxy-headers --forwarded-allow-ips "${NOVA_TRUSTED_PROXY_IPS:-127.0.0.1}"
 else
     case "${NOVA_BIND_IP:-127.0.0.1}" in
         127.0.0.1|::1) ;;
@@ -11,4 +11,4 @@ else
     set -- --no-proxy-headers
 fi
 
-exec python -m uvicorn backend.main:app --host 127.0.0.1 --port 8000 --workers 1 "$@"
+exec python -m uvicorn backend.main:app --host 0.0.0.0 --port 8000 --workers 1 --timeout-graceful-shutdown 60 "$@"

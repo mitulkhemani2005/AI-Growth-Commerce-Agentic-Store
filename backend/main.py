@@ -41,7 +41,7 @@ from backend.admin_agents import (
     refund_manager_agent
 )
 from backend.background_workers import background_worker
-from backend.ollama_loader import ensure_ollama_ready, unload_model_from_vram, uses_host_ollama
+from backend.ollama_loader import ensure_ollama_ready, unload_model_from_vram, uses_external_ollama
 from backend.llm_runtime import gpu_status, configured_model
 from backend.agent_tasks import task_manager
 from backend.observability import observability_manager
@@ -61,6 +61,14 @@ campaign_orchestrator = CampaignOrchestrator(
 )
 
 
+async def warm_external_ollama():
+    while os.getenv("AI_RUNTIME_AVAILABLE") != "true":
+        if await asyncio.to_thread(ensure_ollama_ready):
+            os.environ["AI_RUNTIME_AVAILABLE"] = "true"
+            return
+        await asyncio.sleep(30)
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
     # Validate every mounted route before reporting a healthy startup.
@@ -70,15 +78,18 @@ async def lifespan(app: FastAPI):
     await asyncio.to_thread(sync_controls)
     app.openapi()
     app.state.manual_tasks = set()
-    ai_ready = False
     if AI_ENABLED:
-        ai_ready = await asyncio.to_thread(ensure_ollama_ready)
-        os.environ["AI_RUNTIME_AVAILABLE"] = str(ai_ready).lower()
+        if uses_external_ollama():
+            os.environ["AI_RUNTIME_AVAILABLE"] = "false"
+            app.state.manual_tasks.add(asyncio.create_task(warm_external_ollama()))
+        else:
+            ai_ready = await asyncio.to_thread(ensure_ollama_ready)
+            os.environ["AI_RUNTIME_AVAILABLE"] = str(ai_ready).lower()
+            if not ai_ready:
+                from backend.admin_agents import log_agent_action
+                log_agent_action("Nova Runtime", "Local model unavailable", MODEL_UNAVAILABLE)
     if not external() and BACKGROUND_AGENTS_ENABLED:
         background_worker.start()
-    if AI_ENABLED and not ai_ready:
-        from backend.admin_agents import log_agent_action
-        log_agent_action("Nova Runtime", "Local model unavailable", MODEL_UNAVAILABLE)
     if database.ENABLED and not external():
         app.state.manual_tasks.add(asyncio.create_task(consume()))
     app.state.manual_tasks.add(asyncio.create_task(chat_sessions.expire_idle_customer_sessions()))
@@ -91,23 +102,28 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*app.state.manual_tasks, return_exceptions=True)
         if background_worker._task:
             await asyncio.gather(background_worker._task, *background_worker._cycles.values(), return_exceptions=True)
-        if AI_ENABLED and not uses_host_ollama():
+        if AI_ENABLED and not uses_external_ollama():
             await asyncio.to_thread(unload_model_from_vram, configured_model())
 
 app = FastAPI(title="Nova: Agentic AI Store", version="1.0.0", lifespan=lifespan)
 app.state.manual_tasks = set()
 
-# Enable CORS for local development
+app.middleware("http")(access.protect)
+
+frontend_origin = os.getenv("FRONTEND_URL", "").strip().rstrip("/")
+cors_origins = [origin.strip().rstrip("/") for origin in
+                os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()]
+if frontend_origin and frontend_origin not in cors_origins:
+    cors_origins.append(frontend_origin)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()],
+    allow_origins=cors_origins,
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
 
-app.middleware("http")(access.protect)
 app.include_router(operations_router)
 app.include_router(settlement_router)
 
@@ -134,10 +150,11 @@ async def retry_runtime():
     if not AI_ENABLED:
         raise HTTPException(status_code=409, detail="Enable AI_ENABLED in .env and restart the API.")
     ready = await asyncio.to_thread(ensure_ollama_ready, configured_model())
-    os.environ["AI_RUNTIME_AVAILABLE"] = str(ready).lower()
+    if ready or not uses_external_ollama():
+        os.environ["AI_RUNTIME_AVAILABLE"] = str(ready).lower()
     if ready and BACKGROUND_AGENTS_ENABLED and not external():
         background_worker.start()
-    return {"success": ready, **health()}
+    return {"success": ready, **(await asyncio.to_thread(health))}
 
 # Paths
 BASE_DIR = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))

@@ -21,10 +21,10 @@ COPY backend ./backend
 COPY agents_office/app ./agents_office/app
 COPY static ./static
 COPY data/inventory.json ./data/inventory.json
-COPY --from=frontend-build /build/frontend/dist/office ./agents_office/app/static/office
 COPY --chmod=755 deploy/docker/start-api.sh /usr/local/bin/start-api
 USER nova
-HEALTHCHECK --interval=10s --timeout=4s --start-period=90s --retries=5 \
+EXPOSE 8000
+HEALTHCHECK --interval=30s --timeout=5s --start-period=60s --start-interval=5s --retries=3 \
     CMD ["python", "-c", "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/api/live', timeout=3).close()"]
 CMD ["start-api"]
 

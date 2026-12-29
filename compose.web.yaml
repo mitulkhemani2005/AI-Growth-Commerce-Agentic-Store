@@ -1,0 +1,30 @@
+services:
+  api:
+    environment:
+      NOVA_ACCESS_MODE: ${NOVA_ACCESS_MODE:-local}
+      NOVA_BIND_IP: ${NOVA_BIND_IP:-127.0.0.1}
+      NOVA_USE_HOST_OLLAMA: ${NOVA_USE_HOST_OLLAMA:-true}
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
+      FRONTEND_URL: ${FRONTEND_URL:-http://127.0.0.1:${NOVA_FRONTEND_PORT:-8080}}
+      CORS_ORIGINS: ${CORS_ORIGINS:-http://localhost:5173,http://127.0.0.1:5173}
+    # Web shares the API namespace in this optional local deployment.
+    ports:
+      - target: 8080
+        published: "${NOVA_FRONTEND_PORT:-8080}"
+        host_ip: ${NOVA_BIND_IP:-127.0.0.1}
+
+  web:
+    build:
+      context: .
+      target: web
+    network_mode: service:api
+    depends_on:
+      api:
+        condition: service_healthy
+        restart: true
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/api/live"]
+      interval: 30s
+      timeout: 5s
+      retries: 3

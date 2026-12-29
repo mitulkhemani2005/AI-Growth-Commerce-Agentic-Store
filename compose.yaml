@@ -3,16 +3,14 @@ services:
     build:
       context: .
       target: ${NOVA_DOCKER_API_TARGET:-api}
-    network_mode: service:web
-    depends_on:
-      web:
-        condition: service_started
-        restart: true
+    expose:
+      - "8000"
+    networks:
+      - default
+      - shared-ai
     environment:
-      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://localhost:11434}
-      NOVA_USE_HOST_OLLAMA: "true"
-      NO_PROXY: localhost,127.0.0.1,host.docker.internal
-      no_proxy: localhost,127.0.0.1,host.docker.internal
+      OLLAMA_BASE_URL: ${OLLAMA_BASE_URL:-http://ollama:11434}
+      NOVA_OLLAMA_EXTERNAL: "true"
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:0.6b}
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
       AI_ENABLED: ${AI_ENABLED:-true}
@@ -21,35 +19,26 @@ services:
       NOVA_WORKER_MODE: embedded
       NOVA_STORAGE: sql
       NOVA_DATABASE_URL: ${NOVA_DATABASE_URL:-}
-      NOVA_BIND_IP: ${NOVA_BIND_IP:-127.0.0.1}
-      NOVA_ACCESS_MODE: ${NOVA_ACCESS_MODE:-local}
+      NOVA_ACCESS_MODE: ${NOVA_ACCESS_MODE:-server}
       NOVA_ADMIN_TOKEN: ${NOVA_ADMIN_TOKEN:-}
-      NOVA_CUSTOMER_TOKENS:
+      NOVA_CUSTOMER_TOKENS: ${NOVA_CUSTOMER_TOKENS:-}
+      NOVA_TRUSTED_PROXY_IPS: ${NOVA_TRUSTED_PROXY_IPS:-127.0.0.1}
       PAYMENT_MODE: ${PAYMENT_MODE:-demo}
       RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
       RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
       RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}
-      FRONTEND_URL: ${FRONTEND_URL:-http://127.0.0.1:${NOVA_FRONTEND_PORT:-8080}}
+      FRONTEND_URL: ${FRONTEND_URL:-https://ai-growth-commerce-agentic-store.vercel.app}
+      CORS_ORIGINS: ${CORS_ORIGINS:-}
     init: true
     restart: unless-stopped
+    stop_grace_period: 75s
     volumes:
       - nova-data:/app/.runtime
 
-  web:
-    build:
-      context: .
-      target: web
-    # The API binds to loopback inside the web container's network namespace.
-    ports:
-      - target: 8080
-        published: "${NOVA_FRONTEND_PORT:-8080}"
-        host_ip: ${NOVA_BIND_IP:-127.0.0.1}
-    restart: unless-stopped
-    healthcheck:
-      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/"]
-      interval: 10s
-      timeout: 4s
-      retries: 5
+networks:
+  shared-ai:
+    external: true
+    name: shared-ai
 
 volumes:
   nova-data:

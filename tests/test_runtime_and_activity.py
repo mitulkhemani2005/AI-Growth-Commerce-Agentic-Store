@@ -19,13 +19,29 @@ def test_docker_uses_the_host_loopback_ollama(monkeypatch):
         ollama_loader.get_base_host()
 
 
-def test_unavailable_host_ollama_is_not_started_by_nova(monkeypatch):
-    monkeypatch.setenv("NOVA_USE_HOST_OLLAMA", "true")
-    monkeypatch.setenv("OLLAMA_BASE_URL", "http://localhost:11434")
+def test_external_ollama_uses_the_configured_service_on_the_network(monkeypatch):
+    monkeypatch.setenv("NOVA_OLLAMA_EXTERNAL", "true")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama:11434/v1/")
+    assert ollama_loader.get_base_host() == "http://ollama:11434"
+    for invalid in ("http://token@ollama:11434", "http://ollama:11434/api/chat", "http://ollama:invalid"):
+        monkeypatch.setenv("OLLAMA_BASE_URL", invalid)
+        assert not ollama_loader.ensure_ollama_ready("test:local")
+
+
+def test_unavailable_external_ollama_keeps_the_api_live(monkeypatch):
+    monkeypatch.setenv("NOVA_OLLAMA_EXTERNAL", "true")
+    monkeypatch.setenv("OLLAMA_BASE_URL", "http://ollama:11434")
+    monkeypatch.setenv("AI_RUNTIME_AVAILABLE", "true")
+    monkeypatch.setattr("backend.main.AI_ENABLED", True)
+    monkeypatch.setattr("backend.operations.AI_ENABLED", True)
     monkeypatch.setattr(ollama_loader, "get_running_models", lambda host=None: [])
-    monkeypatch.setattr(ollama_loader, "is_ollama_running", lambda: False)
-    monkeypatch.setattr(ollama_loader, "start_ollama_daemon", lambda: pytest.fail("Host Ollama is managed outside Nova"))
+    monkeypatch.setattr(ollama_loader, "is_ollama_running", lambda host=None: False)
     assert not ollama_loader.ensure_ollama_ready("test:local")
+    with TestClient(app) as client:
+        assert client.get("/api/live").status_code == 200
+        assert client.get("/api/health").json()["status"] == "degraded"
+        assert client.get("/api/inventory").status_code == 200
+        assert client.get("/api/ready").status_code == 503
 
 
 def test_docker_shutdown_keeps_host_model_loaded(monkeypatch):
@@ -63,8 +79,8 @@ def test_local_model_is_ready_on_gpu_mixed_or_cpu(monkeypatch, vram, processor):
 
 def test_missing_configured_model_does_not_load_an_alternative(monkeypatch):
     monkeypatch.setattr(ollama_loader, "get_running_models", lambda host=None: [])
-    monkeypatch.setattr(ollama_loader, "is_ollama_running", lambda: True)
-    monkeypatch.setattr(ollama_loader, "get_available_models", lambda: ["qwen2.5:0.5b"])
+    monkeypatch.setattr(ollama_loader, "is_ollama_running", lambda host=None: True)
+    monkeypatch.setattr(ollama_loader, "get_available_models", lambda host=None: ["qwen2.5:0.5b"])
     monkeypatch.setattr(ollama_loader, "preload_model", lambda *_: pytest.fail("Unexpected model load"))
     assert not ollama_loader.ensure_ollama_ready("qwen2.5:7b")
 
@@ -87,7 +103,7 @@ def test_preload_uses_automatic_placement_and_checks_the_loaded_model(monkeypatc
         assert "num_gpu" not in payload["options"]
         return Response()
 
-    monkeypatch.setattr(ollama_loader.urllib.request, "urlopen", generate)
+    monkeypatch.setattr(ollama_loader._ollama_http, "open", generate)
     monkeypatch.setattr(ollama_loader, "get_running_models", lambda host=None: [
         {"name": "qwen2.5:0.5b", "size": 500, "size_vram": 0}
     ] if loaded else [])

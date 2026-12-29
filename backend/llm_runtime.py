@@ -23,7 +23,9 @@ def gpu_status():
     selected = configured_model()
     loaded = get_loaded_model(selected) or {}
     size = int(loaded.get("size") or 0)
-    vram = int(loaded.get("size_vram") or 0)
+    vram = loaded.get("size_vram", 0)
+    if not isinstance(vram, int) or vram < 0:
+        vram = 0
     gpu_resident = size > 0 and vram >= size
     processor = "Unavailable"
     if gpu_resident:

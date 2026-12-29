@@ -25,7 +25,7 @@ def secured():
 
 
 def customers():
-    data = json.loads(os.getenv("NOVA_CUSTOMER_TOKENS", "{}"))
+    data = json.loads(os.getenv("NOVA_CUSTOMER_TOKENS") or "{}")
     if not isinstance(data, dict) or any(not isinstance(t, str) or len(t) < 32 or not uid or uid.upper() == "ALL"
                                         for uid, t in data.items()) or len(set(data.values())) != len(data):
         raise RuntimeError("Each customer must have a distinct token of at least 32 characters.")

@@ -2,29 +2,72 @@
 
 Nova is a local agentic commerce application with a separate React frontend, FastAPI API, seven autonomous specialist agents, synthetic shoppers, and an Ollama model with GPU acceleration and CPU fallback.
 
-## Deploy with Docker
+## Deploy the backend on Coolify
 
-On Docker Desktop, start Ollama on the same machine at `http://localhost:11434` and install the configured model with `ollama pull qwen3:0.6b` if needed. The Docker environment keeps `OLLAMA_BASE_URL=http://localhost:11434`. Nova reaches that host service through `host.docker.internal`, so Ollama keeps its existing models and GPU or CPU settings. [Docker Desktop host networking](https://docs.docker.com/desktop/features/networking/networking-how-tos/#connect-a-container-to-a-service-on-the-host)
+The root `compose.yaml` starts the FastAPI `api` service with its embedded worker. It listens on container port `8000`. Coolify handles HTTPS, and the Vercel frontend keeps using Nova's existing API and static asset routes. The default image builds without Node. The `nova-data` volume at `/app/.runtime` holds SQLite and the local runtime state. Keep one API instance for that volume and back it up while the service is stopped.
 
-From the project root, build Nova and initialize its SQLite store from the catalog seed.
+### Connect the existing Ollama service
 
-```sh
-docker compose --env-file .env.docker.example up --build -d --wait
-```
-
-If you already started the earlier stack with a bundled Ollama, run `docker compose --env-file .env.docker.example down --remove-orphans` before switching to the host. Keep the same Compose project name and env file to reuse `nova-data`.
-
-Open the [storefront](http://127.0.0.1:8080/), [Operations](http://127.0.0.1:8080/admin), [Agent Office](http://127.0.0.1:8080/office/), or [API docs](http://127.0.0.1:8080/docs). Use [`/api/ready`](http://127.0.0.1:8080/api/ready) for deployment checks and `/api/live` for process health. Check model placement with `ollama ps` on the host. The published web port defaults to `127.0.0.1:8080`. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
-
-For a deployment that runs Ollama inside Docker, add `compose.ollama.yaml`. This works with Docker Engine 28 or newer and downloads the chosen model to the `ollama-models` volume. To grant the managed container NVIDIA GPU access, also add `-f compose.gpu.yaml` with Docker Compose 2.30 or newer. [Docker GPU support](https://docs.docker.com/compose/how-tos/gpu-support/)
+Create `shared-ai` once on the same Docker server Coolify uses. Attach the running Ollama container if it is not already on that network. Replace `YOUR_OLLAMA_CONTAINER` with its actual name.
 
 ```sh
-docker compose --env-file .env.docker.example -f compose.yaml -f compose.ollama.yaml up --build -d --wait
+docker network inspect shared-ai >/dev/null 2>&1 || docker network create shared-ai
+docker network connect --alias ollama shared-ai YOUR_OLLAMA_CONTAINER
+docker exec YOUR_OLLAMA_CONTAINER ollama show qwen3:0.6b
 ```
 
-Copy `.env.docker.example` to `.env.docker` for deployment settings, then pass `--env-file .env.docker` to Compose. For remote access, set `NOVA_ACCESS_MODE=server` and configure a distinct owner token and customer tokens using the [Access and payments](#access-and-payments) settings. Put a trusted HTTPS reverse proxy in front of Nova and set `FRONTEND_URL` to the public HTTPS address. Set `NOVA_FRONTEND_PORT` if the default port is taken. Leave `NOVA_DATABASE_URL` empty for SQLite or set it to a reachable PostgreSQL DSN.
+For a durable attachment, declare `shared-ai` as an external network in Ollama's own Compose project and give its service the `ollama` alias on that network. If it already has a resolvable name on `shared-ai`, use that name in `OLLAMA_BASE_URL`. Ollama must listen on a container interface accessible to its peers, such as `OLLAMA_HOST=0.0.0.0:11434` inside its container. Keep port `11434` private. If the model is missing, install it on that instance with `docker exec YOUR_OLLAMA_CONTAINER ollama pull qwen3:0.6b`. Nova connects to the configured daemon and loads the installed model when it becomes available. [Docker external networks](https://docs.docker.com/compose/how-tos/networking/#use-an-existing-network) · [Ollama network configuration](https://docs.ollama.com/faq#how-can-i-expose-ollama-on-my-network)
 
-The `nova-data` volume stores Nova's runtime state. `docker compose --env-file .env.docker down` stops the base stack and keeps that volume. Back up `nova-data` while the stack is stopped. Use a separate Compose project for Razorpay Test Mode. If you need its automated test buyers, set `NOVA_DOCKER_API_TARGET=api-browser` to include Node and Playwright Chromium. Demo checkout works with the default image.
+### Configure Coolify and Vercel
+
+1. Create a Git-based **Docker Compose** application on the Ollama server. Use the repository root as the base directory, `/compose.yaml` as the Compose location, and the standard Compose deployment mode so Coolify generates proxy routing.
+2. In **Domains**, select service `api` and enter `https://api.example.com:8000`, replacing the hostname with your API domain. Point DNS at the Coolify server. The `:8000` selects the internal port. Outside Coolify, use `https://api.example.com` on the standard HTTPS port. [Coolify Compose domains](https://coolify.io/docs/applications/builds/docker-compose#configure-public-services)
+3. In **Environment Variables**, set the following runtime values. Replace all examples with your deployment values. Generate a different random token of at least 32 characters for the owner and for each customer. Store those tokens in Coolify and supply them to the corresponding sign-in forms.
+
+| Variable | Value |
+| --- | --- |
+| `NOVA_ACCESS_MODE` | `server` |
+| `NOVA_ADMIN_TOKEN` | Your owner token |
+| `NOVA_CUSTOMER_TOKENS` | JSON mapping customer IDs to tokens, such as `{"user_alex":"YOUR_CUSTOMER_TOKEN"}` |
+| `OLLAMA_BASE_URL` | `http://ollama:11434` or the existing service's origin on `shared-ai` |
+| `OLLAMA_MODEL` | `qwen3:0.6b` |
+| `FRONTEND_URL` | `https://ai-growth-commerce-agentic-store.vercel.app` by default. Set your exact custom origin if it changes. |
+| `CORS_ORIGINS` | Optional comma-separated list of additional allowed origins. `FRONTEND_URL` is already allowed. |
+| `AI_ENABLED` / `BACKGROUND_AGENTS_ENABLED` | `true` / `true` |
+| `PAYMENT_MODE` / `BUYER_SIMULATION_ENABLED` | `demo` / `false` |
+| `NOVA_DATABASE_URL` | Empty for persistent SQLite, or a reachable PostgreSQL DSN |
+
+For protected Razorpay, set `PAYMENT_MODE=razorpay` and supply `RAZORPAY_KEY_ID`, `RAZORPAY_KEY_SECRET`, and `RAZORPAY_WEBHOOK_SECRET` as runtime secrets. Register the HTTPS webhook at `/api/payment/webhook`. If you need forwarded client IPs or HTTPS scheme inside Nova, set `NOVA_TRUSTED_PROXY_IPS` to the Coolify proxy's IP on the network it uses to reach `api`. Keep the trust list limited to your proxy.
+
+4. In the Vercel project's server-side environment, set `NOVA_BACKEND_URL=https://api.example.com` with your API domain and redeploy Vercel. Use the origin without `/api` or `:8000`.
+5. Deploy in Coolify. In **Persistent Storage**, confirm that the volume for `/app/.runtime` stays attached across redeploys. Coolify reads the Dockerfile check on `/api/live` automatically. `/api/ready` checks storage and AI readiness separately and can return `503` during an Ollama outage while the store API stays available. [Coolify health checks](https://coolify.io/docs/applications/builds/docker-compose#health-checks)
+
+### Verify the deployment
+
+```sh
+curl -fsS https://api.example.com/api/live
+curl -fsS https://api.example.com/api/health
+curl -fsS https://api.example.com/api/ready
+curl -fsS https://ai-growth-commerce-agentic-store.vercel.app/api/health
+```
+
+`/api/live` returns `alive: true`. Once Ollama is ready, `/api/health` reports `ai_ready: true` and `/api/ready` reports `ready: true`. The Vercel request should return the same JSON health response. On the server, verify Docker DNS and Ollama from the API container without opening a host port:
+
+```sh
+docker exec YOUR_NOVA_API_CONTAINER python -c 'from backend.ollama_loader import get_base_host, get_available_models; print(get_base_host(), get_available_models())'
+```
+
+For standalone Compose outside Coolify, use a private env file with the same runtime settings and run `docker compose --env-file .env.docker config --quiet` and `docker compose --env-file .env.docker up -d --build`. Its `api` service accepts requests from peers on its Docker networks.
+
+### Optional local Docker storefront
+
+On Docker Desktop, start your host Ollama at `http://localhost:11434` first. Create `shared-ai` as above, then include the web override:
+
+```sh
+docker compose --env-file .env.docker.example -f compose.yaml -f compose.web.yaml up --build -d --wait
+```
+
+Open [Nova on port 8080](http://127.0.0.1:8080/). The example uses local demo access and reaches host Ollama through `host.docker.internal`. Set `NOVA_USE_HOST_OLLAMA=false` and `OLLAMA_BASE_URL` to a service on `shared-ai` to use a networked daemon with the web override. Use `NOVA_DOCKER_API_TARGET=api-browser` for automated local Razorpay test buyers, which need Chromium. [Docker Desktop host networking](https://docs.docker.com/desktop/features/networking/networking-how-tos/#connect-a-container-to-a-service-on-the-host)
 
 ## Start the project
 

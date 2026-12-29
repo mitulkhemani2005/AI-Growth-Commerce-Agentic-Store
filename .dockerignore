@@ -34,4 +34,3 @@
 **/*.sqlite3*
 frontend/e2e
 frontend/tests
-agents_office/app/static/office

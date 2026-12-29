@@ -1,139 +1,81 @@
 import os
 import json
 import time
-import subprocess
 import urllib.request
 import urllib.error
 from urllib.parse import urlsplit
 from typing import Optional, Dict, Any, List
 
-# Let Ollama choose GPU, mixed, or CPU placement based on available hardware.
-os.environ.setdefault("OLLAMA_MAX_LOADED_MODELS", "1")
-os.environ.setdefault("OLLAMA_NUM_PARALLEL", "1")
-os.environ.setdefault("OLLAMA_MAX_QUEUE", "32")
-# ─────────────────────────────────────────────────────────────────────────────
+class _NoRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        return None
 
-def get_ollama_models_dir() -> Optional[str]:
-    """Retrieves the configured OLLAMA_MODELS directory, checking process and Windows registry/user env."""
-    if os.environ.get("OLLAMA_MODELS"):
-        return os.environ.get("OLLAMA_MODELS")
-    
-    # Check Windows User and Machine environment variables
-    try:
-        import winreg
-        for hkey, subkey in [
-            (winreg.HKEY_CURRENT_USER, r"Environment"),
-            (winreg.HKEY_LOCAL_MACHINE, r"SYSTEM\CurrentControlSet\Control\Session Manager\Environment")
-        ]:
-            try:
-                with winreg.OpenKey(hkey, subkey) as key:
-                    val, _ = winreg.QueryValueEx(key, "OLLAMA_MODELS")
-                    if val and os.path.exists(val):
-                        return val
-            except Exception:
-                pass
-    except Exception:
-        pass
-    
-    # Common custom locations
-    candidates = [
-        r"D:\Users\khema\.ollama\models",
-        os.path.expanduser(r"~\.ollama\models")
-    ]
-    for c in candidates:
-        if os.path.exists(c):
-            return c
-    return None
+
+_ollama_http = urllib.request.build_opener(urllib.request.ProxyHandler({}), _NoRedirect())
 
 
 def uses_host_ollama() -> bool:
     return os.getenv("NOVA_USE_HOST_OLLAMA", "false") == "true"
 
 
+def uses_external_ollama() -> bool:
+    return uses_host_ollama() or os.getenv("NOVA_OLLAMA_EXTERNAL", "false") == "true"
+
+
 def get_base_host() -> str:
-    """Resolve the configured loopback URL for native Ollama API requests."""
+    """Resolve the deployment's configured origin for native Ollama API requests."""
     url = os.environ.get("OLLAMA_BASE_URL", "http://127.0.0.1:11434").strip().rstrip("/").removesuffix("/v1")
-    parsed = urlsplit(url)
-    if (parsed.scheme not in {"http", "https"} or parsed.hostname not in {"127.0.0.1", "localhost", "::1"}
+    invalid_origin = "OLLAMA_BASE_URL must be an HTTP(S) origin, optionally ending in /v1."
+    try:
+        parsed = urlsplit(url)
+        port = parsed.port
+    except ValueError as error:
+        raise RuntimeError(invalid_origin) from error
+    if (parsed.scheme not in {"http", "https"} or not parsed.hostname
             or parsed.username is not None or parsed.path or parsed.query or parsed.fragment):
-        raise RuntimeError("Only a loopback Ollama endpoint is permitted.")
+        raise RuntimeError(invalid_origin)
+    if parsed.hostname not in {"127.0.0.1", "localhost", "::1"}:
+        if uses_host_ollama() or not uses_external_ollama():
+            raise RuntimeError("Only a loopback Ollama endpoint is permitted.")
+        return url
     if uses_host_ollama():
-        port = f":{parsed.port}" if parsed.port is not None else ""
-        return f"{parsed.scheme}://host.docker.internal{port}"
+        suffix = f":{port}" if port is not None else ""
+        return f"{parsed.scheme}://host.docker.internal{suffix}"
     return url.replace("http://localhost", "http://127.0.0.1")
 
 
 def is_ollama_running(host: Optional[str] = None) -> bool:
     """Checks if the Ollama daemon is reachable."""
-    host = host or get_base_host()
     try:
+        host = host or get_base_host()
         req = urllib.request.Request(f"{host}/api/tags", headers={"User-Agent": "AgenticStoreLoader/1.0"})
-        with urllib.request.urlopen(req, timeout=2) as resp:
+        with _ollama_http.open(req, timeout=2) as resp:
             return resp.status == 200
     except Exception:
         return False
 
 
-def start_ollama_daemon() -> bool:
-    """Attempts to start ollama serve in the background if not currently running."""
-    if is_ollama_running():
-        return True
-    
-    models_dir = get_ollama_models_dir()
-    env = os.environ.copy()
-    if models_dir:
-        env["OLLAMA_MODELS"] = models_dir
-    print(f"[Ollama Loader] Ollama daemon not running. Attempting to start background server...", flush=True)
-    if models_dir:
-        print(f"[Ollama Loader] Using models directory: {models_dir}", flush=True)
-
-    try:
-        # Start detached background process
-        creationflags = 0
-        if os.name == "nt":
-            # CREATE_NO_WINDOW or DETACHED_PROCESS
-            creationflags = subprocess.CREATE_NO_WINDOW | subprocess.DETACHED_PROCESS
-
-        subprocess.Popen(
-            ["ollama", "serve"],
-            env=env,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            creationflags=creationflags
-        )
-        
-        # Wait up to 10 seconds for Ollama to start responding
-        for _ in range(20):
-            time.sleep(0.5)
-            if is_ollama_running():
-                print("[Ollama Loader] Ollama daemon started successfully.", flush=True)
-                return True
-    except Exception as e:
-        print(f"[Ollama Loader Warning] Could not auto-launch 'ollama serve': {e}", flush=True)
-
-    return is_ollama_running()
-
-
 def get_available_models(host: Optional[str] = None) -> List[str]:
     """Returns a list of model tags available in the local Ollama instance."""
-    host = host or get_base_host()
     try:
+        host = host or get_base_host()
         req = urllib.request.Request(f"{host}/api/tags", headers={"User-Agent": "AgenticStoreLoader/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with _ollama_http.open(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return [m.get("name") for m in data.get("models", []) if m.get("name")]
+            return [model["name"] for model in data.get("models", [])
+                    if isinstance(model, dict) and isinstance(model.get("name"), str)]
     except Exception:
         return []
 
 
 def get_running_models(host: Optional[str] = None) -> List[Dict[str, Any]]:
     """Return the models currently loaded by Ollama and their memory usage."""
-    host = host or get_base_host()
     try:
+        host = host or get_base_host()
         req = urllib.request.Request(f"{host}/api/ps", headers={"User-Agent": "AgenticStoreLoader/1.0"})
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with _ollama_http.open(req, timeout=3) as resp:
             data = json.loads(resp.read().decode("utf-8"))
-            return data.get("models", [])
+            return [model for model in data.get("models", []) if isinstance(model, dict)]
     except Exception:
         return []
 
@@ -149,31 +91,29 @@ def get_loaded_model(model_name: str, host: Optional[str] = None) -> Optional[Di
         return None
     for running in get_running_models(host):
         name = running.get("name") or running.get("model") or ""
-        if normalized_model_name(name) == normalized and int(running.get("size") or 0) > 0:
+        size = running.get("size")
+        if isinstance(name, str) and normalized_model_name(name) == normalized and isinstance(size, int) and size > 0:
             return running
     return None
 
 
 def preload_model(model_name: str, host: Optional[str] = None) -> bool:
     """Warm up the model and keep it loaded using Ollama's automatic placement."""
-    host = host or get_base_host()
-    ctx_len = int(os.environ.get("OLLAMA_NUM_CTX", "4096"))
-    payload = {
-        "model": model_name,
-        "keep_alive": -1,  # Keeps model resident for the process lifetime
-        "options": {
-            "num_ctx": ctx_len
-        },
-        "stream": False,
-    }
     try:
+        host = host or get_base_host()
+        payload = {
+            "model": model_name,
+            "keep_alive": -1,
+            "options": {"num_ctx": int(os.environ.get("OLLAMA_NUM_CTX", "4096"))},
+            "stream": False,
+        }
         print(f"[Ollama Loader] Preloading '{model_name}' (keep_alive: Forever)...", flush=True)
         req = urllib.request.Request(
             f"{host}/api/generate",
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json", "User-Agent": "AgenticStoreLoader/1.0"}
         )
-        with urllib.request.urlopen(req, timeout=60) as resp:
+        with _ollama_http.open(req, timeout=60) as resp:
             if resp.status != 200:
                 return False
         return get_loaded_model(model_name, host) is not None
@@ -189,43 +129,38 @@ def ensure_ollama_ready(preferred_model: Optional[str] = None) -> bool:
     target = normalized_model_name(preferred_model or os.getenv("OLLAMA_MODEL", "qwen3:0.6b"))
     if "cloud" in target.lower():
         return False
-    if get_loaded_model(target) is not None:
+    try:
+        host = get_base_host()
+    except RuntimeError as error:
+        print(f"[Ollama] {error}", flush=True)
+        return False
+    if get_loaded_model(target, host) is not None:
         return True
-
-    if not is_ollama_running():
-        if uses_host_ollama():
-            print(f"[Ollama] Start Ollama on the host. Nova could not reach {get_base_host()}.", flush=True)
-            return False
-        if not start_ollama_daemon():
-            print("\n" + "=" * 60, flush=True)
-            print("  [WARNING] Ollama server is NOT running at http://127.0.0.1:11434", flush=True)
-            print("  Please open a terminal and run:", flush=True)
-            print("    ollama serve", flush=True)
-            print("=" * 60 + "\n", flush=True)
-            return False
-
-    if target not in {normalized_model_name(name) for name in get_available_models()}:
+    if not is_ollama_running(host):
+        print(f"[Ollama] Configured endpoint is unavailable at {host}.", flush=True)
+        return False
+    if target not in {normalized_model_name(name) for name in get_available_models(host)}:
         print(f"[Ollama] Configured local model '{target}' is not installed.", flush=True)
         return False
-    return preload_model(target)
+    return preload_model(target, host)
 
 
 def unload_model_from_vram(model_name: str, host: Optional[str] = None) -> bool:
     """
     Send an unload request to Ollama with keep_alive=0 to release model memory.
     """
-    host = host or get_base_host()
     payload = {
         "model": model_name,
         "keep_alive": 0
     }
     try:
+        host = host or get_base_host()
         req = urllib.request.Request(
             f"{host}/api/generate",
             data=json.dumps(payload).encode("utf-8"),
             headers={"Content-Type": "application/json", "User-Agent": "AgenticStoreLoader/1.0"}
         )
-        with urllib.request.urlopen(req, timeout=3) as resp:
+        with _ollama_http.open(req, timeout=3) as resp:
             return resp.status == 200
     except BaseException:
         return False
