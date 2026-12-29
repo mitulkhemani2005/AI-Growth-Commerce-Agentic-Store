@@ -17,12 +17,11 @@ _sandbox = tempfile.TemporaryDirectory(prefix="nova-tests-")
 _test_data = Path(_sandbox.name) / "data"
 shutil.copytree(Path(__file__).resolve().parents[1] / "data", _test_data)
 os.environ["NOVA_DATA_DIR"] = str(_test_data)
-os.environ.update(NOVA_STORAGE="json", NOVA_DATABASE_URL="", NOVA_ACCESS_MODE="local", NOVA_CUSTOMER_TOKENS="{}", NOVA_WORKER_MODE="embedded", RAZORPAY_WEBHOOK_SECRET="")
+os.environ.update(NOVA_STORAGE="json", NOVA_DATABASE_URL="", NOVA_WORKER_MODE="embedded", RAZORPAY_WEBHOOK_SECRET="")
 os.environ["PAYMENT_MODE"] = "demo"
 os.environ["AI_ENABLED"] = "false"
 os.environ["BACKGROUND_AGENTS_ENABLED"] = "false"
 os.environ["BUYER_SIMULATION_ENABLED"] = "false"
-os.environ["NOVA_ADMIN_TOKEN"] = ""
 os.environ["RAZORPAY_KEY_ID"] = ""
 os.environ["RAZORPAY_KEY_SECRET"] = "nova-disposable-test-secret"
 

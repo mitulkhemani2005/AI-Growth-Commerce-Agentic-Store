@@ -1,7 +1,6 @@
 import React, { useState, useEffect, Suspense, lazy } from 'react';
 import { StoreProvider, useStore } from './context/StoreContext';
 import { AdminProvider, useAdmin } from './context/AdminContext';
-import { api, novaChatSessionKey } from './api/client';
 
 // Shared
 import Header from './components/shared/Header';
@@ -46,10 +45,7 @@ function MainApp() {
 
   const [activeCategory, setActiveCategory] = useState('ALL');
   const [isNovaOpen, setIsNovaOpen] = useState(false);
-  const [ownerAccessRequired, setOwnerAccessRequired] = useState(false);
-  const [ownerToken, setOwnerToken] = useState('');
-
-  const { toastMessage, currentUser, serviceStatus } = useStore();
+  const { toastMessage, currentUser } = useStore();
   const { activeTab, loadAllAdminData } = useAdmin();
 
   useEffect(() => {
@@ -58,12 +54,9 @@ function MainApp() {
 
   useEffect(() => {
     const onPopState = () => setCurrentView(viewFromPath());
-    const onOwnerAccess = () => setOwnerAccessRequired(true);
     window.addEventListener('popstate', onPopState);
-    window.addEventListener('nova:owner-access-required', onOwnerAccess);
     return () => {
       window.removeEventListener('popstate', onPopState);
-      window.removeEventListener('nova:owner-access-required', onOwnerAccess);
     };
   }, []);
 
@@ -109,24 +102,6 @@ function MainApp() {
       />
 
       {currentView === 'system' && <Suspense fallback={<p className="page-width" role="status">Opening the project explorer…</p>}><SystemView navigate={setCurrentView}/></Suspense>}
-      {currentView === 'store' && serviceStatus?.access_mode === 'server' && <form className="customer-login" onSubmit={event => {
-        event.preventDefault();
-        const token = new FormData(event.target).get('token')?.trim();
-        if (token) sessionStorage.setItem('novaCustomerToken', token);
-        else {
-          const key = novaChatSessionKey(currentUser.id);
-          const chatSession = sessionStorage.getItem(key);
-          if (chatSession) void api.chatHistory(currentUser.id, true, chatSession).catch(() => {});
-          sessionStorage.removeItem(key);
-          sessionStorage.removeItem('novaCustomerToken');
-        }
-        location.reload();
-      }}>
-        <strong>{currentUser.signedIn ? 'Signed in as ' + currentUser.name : 'Customer access'}</strong>
-        {!currentUser.signedIn && <input required type="password" name="token" autoComplete="off" placeholder="Customer token" aria-label="Customer access token" />}
-        <button type="submit" className="button button-dark">{currentUser.signedIn ? 'Sign out' : 'Sign in'}</button>
-      </form>}
-
       {/* View 1: Customer Storefront (Nike-Style Editorial) */}
       {currentView === 'store' && (
         <main className="store-main">
@@ -174,21 +149,6 @@ function MainApp() {
         <Suspense fallback={<p role="status">Loading Operations…</p>}><div className="admin-layout">
           <AdminSidebar onOpenStorefront={() => setCurrentView('store')} />
           <section className="admin-main-view">
-            {ownerAccessRequired && (
-              <form className="glass-panel owner-access-form" onSubmit={async event => {
-                event.preventDefault();
-                sessionStorage.setItem('novaAdminToken', ownerToken.trim());
-                setOwnerAccessRequired(false);
-                setOwnerToken('');
-                await loadAllAdminData();
-              }}>
-                <label htmlFor="owner-token">Owner access token</label>
-                <input id="owner-token" type="password" className="form-input" required autoComplete="off"
-                  value={ownerToken} onChange={event => setOwnerToken(event.target.value)} />
-                <button className="nike-pill-btn accent-volt" type="submit">Unlock Owner Studio</button>
-              </form>
-            )}
-
             {activeTab === 'overview' && <OverviewTab />}
             {activeTab === 'activity' && <><div className="ops-heading"><div><span className="eyebrow">LIVE OPERATIONS</span><h1>The activity stream<span>.</span></h1><p>Real agent work, as it happens. Updated every two seconds.</p></div></div><ActivityPanel expanded /></>}
             {activeTab === 'campaigns' && <CampaignsTab />}

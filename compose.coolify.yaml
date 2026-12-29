@@ -21,7 +21,6 @@ services:
       NOVA_WORKER_MODE: embedded
       NOVA_STORAGE: sql
       NOVA_DATABASE_URL: ${NOVA_DATABASE_URL:-}
-      NOVA_ACCESS_MODE: open
       NOVA_TRUSTED_PROXY_IPS: ${NOVA_TRUSTED_PROXY_IPS:-127.0.0.1}
       # Match the local hosted checkout and AI shopper workflow.
       PAYMENT_MODE: razorpay_test

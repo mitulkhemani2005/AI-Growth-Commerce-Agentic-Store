@@ -24,7 +24,7 @@ export default async function handler(request, response) {
     incoming.searchParams.delete('__nova_path');
     target.search = incoming.searchParams.toString();
     const headers = { 'ngrok-skip-browser-warning': 'true' };
-    for (const name of ['authorization', 'content-type', 'accept', 'x-nova-chat-session', 'idempotency-key']) {
+    for (const name of ['content-type', 'accept', 'x-nova-chat-session', 'idempotency-key']) {
       if (request.headers[name]) headers[name] = request.headers[name];
     }
     const options = { method: request.method, headers, signal: AbortSignal.timeout(115000), redirect: 'manual' };

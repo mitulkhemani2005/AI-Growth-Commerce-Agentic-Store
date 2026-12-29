@@ -140,15 +140,7 @@ export function StoreProvider({ children }) {
     async function start() {
       const status = await api.getHealth().catch(() => null);
       setServiceStatus(status);
-      const tasks = [refreshCatalog(), refreshPaymentConfig()];
-      if (status?.access_mode === 'server') {
-        const profile = await api.getSession().catch(() => null);
-        const user = profile ? {id: profile.user_id, name: profile.name || profile.user_id, address: profile.shipping_address, email: profile.email, signedIn:true} : {id:'guest', name:'Guest'};
-        activeUserId.current = user.id;
-        setCurrentUser(user);
-        if (profile) tasks.push(refreshCart(user.id), refreshOrders(user.id));
-      } else tasks.push(refreshCart(), refreshOrders(), refreshAP2Status());
-      await Promise.all(tasks);
+      await Promise.all([refreshCatalog(), refreshPaymentConfig(), refreshCart(), refreshOrders(), refreshAP2Status()]);
     }
     start().finally(() => setIsLoadingCatalog(false));
   }, []); // eslint-disable-line react-hooks/exhaustive-deps

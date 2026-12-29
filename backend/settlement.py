@@ -86,14 +86,13 @@ def process_event(event):
 
 
 @router.get("/api/payment/pending")
-def pending_checkout(request: Request, user_id: str):
+def pending_checkout(user_id: str):
     """Recover the original gateway quote when the browser no longer has its reference."""
-    user = request.state.user_id or user_id
     if PAYMENT_MODE == "razorpay":
         intents = payment_manager._intents.get()
         for ref, hold in active().items():
             intent = intents.get(ref, {})
-            if (hold["owner"] == user and intent.get("user_id") == user
+            if (hold["owner"] == user_id and intent.get("user_id") == user_id
                     and not intent.get("is_sandbox") and not intent.get("result")):
                 return {"ref": ref, "amount": intent["amount"], "ap2": bool(intent.get("ap2")),
                         "address": intent["shipping_address"], "expires_at": intent["expires_at"],
@@ -103,8 +102,7 @@ def pending_checkout(request: Request, user_id: str):
 
 
 @router.get("/api/payment/status/{ref}")
-def status(ref: str, request: Request, user_id: str):
-    user_id = request.state.user_id or user_id
+def status(ref: str, user_id: str):
     intent = payment_manager._intents.get().get(ref)
     if not intent or intent.get("user_id") != user_id:
         raise HTTPException(404, "Checkout unavailable.")
@@ -114,10 +112,9 @@ def status(ref: str, request: Request, user_id: str):
 
 
 @router.post("/api/payment/reconcile/{ref}")
-def reconcile(ref: str, request: Request, user_id: str):
+def reconcile(ref: str, user_id: str):
     """Recover a dismissed popup or lost callback using the provider's own payment list."""
-    user = request.state.user_id or user_id
-    summary = status(ref, request, user)
+    summary = status(ref, user_id)
     if summary["state"] == "confirmed":
         return summary
     intent = payment_manager._intents.get()[ref]
@@ -135,7 +132,7 @@ def reconcile(ref: str, request: Request, user_id: str):
                     or payment.get("currency") != "INR" or not payment.get("id")):
                 raise HTTPException(409, "Payment does not match the original order. Contact the store.")
             process_event({**payment, "event":"payment.captured"})
-            return status(ref, request, user)
+            return status(ref, user_id)
     if any(p.get("status") == "authorized" for p in payments):
         return {"state":"authorized"}
     if summary["state"] == "pending":
@@ -144,7 +141,7 @@ def reconcile(ref: str, request: Request, user_id: str):
 
 
 @router.post("/api/payment/release/{ref}")
-def cancel_hold(ref: str, request: Request, user_id: str):
+def cancel_hold(ref: str, user_id: str):
     if PAYMENT_MODE != "demo":
         raise HTTPException(409, "Gateway checkouts expire automatically.")
-    return {"released": release(ref, request.state.user_id or user_id)}
+    return {"released": release(ref, user_id)}

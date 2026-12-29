@@ -134,10 +134,8 @@ def test_buyer_interval_update_is_persisted():
     assert next(buyer for buyer in buyers if buyer["id"] == "buyer_alex")["interval_seconds"] == 60
 
 
-def test_owner_token_is_required_when_configured(monkeypatch):
-    monkeypatch.setenv("NOVA_ADMIN_TOKEN", "nova-test-owner")
-    assert client.get("/api/admin/treasury").status_code == 401
-    assert client.get("/api/admin/treasury", headers={"Authorization": "Bearer nova-test-owner"}).status_code == 200
+def test_treasury_is_public():
+    assert client.get("/api/admin/treasury").status_code == 200
     assert client.get("/api/inventory").status_code == 200
 
 

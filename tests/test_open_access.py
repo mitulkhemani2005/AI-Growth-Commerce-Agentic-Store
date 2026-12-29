@@ -11,8 +11,8 @@ from backend import access
 from backend.main import app
 
 
-def test_open_mode_allows_store_and_admin_without_tokens(monkeypatch):
-    monkeypatch.setenv("NOVA_ACCESS_MODE", "open")
+def test_store_and_admin_are_public_even_with_legacy_env(monkeypatch):
+    monkeypatch.setenv("NOVA_ACCESS_MODE", "server")
     monkeypatch.setenv("NOVA_ADMIN_TOKEN", "old-owner-token")
     monkeypatch.setenv("NOVA_CUSTOMER_TOKENS", "{}")
     client = TestClient(app, client=("203.0.113.10", 4000), base_url="https://api.example.com")
@@ -29,7 +29,6 @@ def test_open_mode_allows_store_and_admin_without_tokens(monkeypatch):
 
 
 def test_open_gateway_config_can_start_without_keys(monkeypatch):
-    monkeypatch.setenv("NOVA_ACCESS_MODE", "open")
     monkeypatch.setenv("NOVA_STORAGE", "sql")
     monkeypatch.setattr(access, "PAYMENT_MODE", "razorpay")
     for name in ("RAZORPAY_KEY_ID", "RAZORPAY_KEY_SECRET", "RAZORPAY_WEBHOOK_SECRET"):
@@ -45,7 +44,6 @@ def test_open_gateway_startup_and_persistence(tmp_path):
     shutil.copy(root / "data" / "inventory.json", tmp_path / "inventory.json")
     env = os.environ.copy()
     env.update(NOVA_DATA_DIR=str(tmp_path), NOVA_STORAGE="sql", NOVA_DATABASE_URL="",
-               NOVA_ACCESS_MODE="open", NOVA_ADMIN_TOKEN="", NOVA_CUSTOMER_TOKENS="{}",
                PAYMENT_MODE="razorpay", RAZORPAY_KEY_ID="", RAZORPAY_KEY_SECRET="",
                RAZORPAY_WEBHOOK_SECRET="", AI_ENABLED="false", BACKGROUND_AGENTS_ENABLED="false")
     script = '''

@@ -20,7 +20,7 @@ export default function Header({ currentView, setCurrentView }) {
           <button className="icon-button" onClick={() => setIsOrdersOpen(true)} aria-label="View orders"><Package size={20} /></button>
           <button className="icon-button bag-toggle" onClick={() => setIsCartOpen(true)} aria-label="Open shopping bag"><ShoppingBag size={20} />{cart.item_count > 0 && <span className="count-badge">{cart.item_count}</span>}</button>
         </>}
-        {currentView === 'store' && serviceStatus?.access_mode !== 'server' && <button className="profile-button" onClick={() => setIsUserModalOpen(true)} aria-label="Switch customer profile"><UserRound size={16} /><span>{currentUser.name.split(' ')[0]}</span></button>}
+        {currentView === 'store' && <button className="profile-button" onClick={() => setIsUserModalOpen(true)} aria-label="Switch customer profile"><UserRound size={16} /><span>{currentUser.name.split(' ')[0]}</span></button>}
       </div>
     </header>
     {currentView === 'admin' && <div className="workspace-bar"><span><Sparkles size={13} /> YOUR COMMERCE WORKSPACE</span><span>Live inventory · Local intelligence · Clear decisions</span></div>}

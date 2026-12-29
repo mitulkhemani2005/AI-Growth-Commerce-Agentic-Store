@@ -11,7 +11,6 @@ const API_BASE = (import.meta.env?.VITE_API_BASE_URL || '').replace(/\/$/, '');
 // This prevents React StrictMode, concurrent polls, and component remounts from
 // hammering the backend with duplicate requests.
 const _inFlight = new Map();
-let accessMode = null;
 const NOVA_CHAT_SESSION = 'X-Nova-Chat-Session';
 const NOVA_CHAT_KEY = 'novaChatSession:';
 
@@ -32,11 +31,7 @@ async function apiRequest(endpoint, options = {}) {
   const url = `${API_BASE}${endpoint}`;
   const method = (options.method || 'GET').toUpperCase();
 
-  const owner = endpoint.startsWith('/api/admin') || endpoint.startsWith('/api/v1/office') ||
-    ['/api/settings', '/api/simulation/failure-test', '/api/payment/dashboard-info'].some(path => endpoint.split('?')[0] === path);
-  const token = !['server', 'local'].includes(accessMode) || typeof sessionStorage === 'undefined'
-    ? null : sessionStorage.getItem(owner ? 'novaAdminToken' : 'novaCustomerToken');
-  const cacheKey = JSON.stringify([url, token, options.headers?.[NOVA_CHAT_SESSION]]);
+  const cacheKey = JSON.stringify([url, options.headers?.[NOVA_CHAT_SESSION]]);
   // Dedup only idempotent GET requests
   if (method === 'GET' && _inFlight.has(cacheKey)) {
     return _inFlight.get(cacheKey);
@@ -47,8 +42,6 @@ async function apiRequest(endpoint, options = {}) {
     signal: options.signal || AbortSignal.timeout(/chat|generate-summary|ceo\/discussion|salaries\/negotiate|runtime\/retry|reset-store/.test(endpoint) ? 120000 : 15000),
     headers: {
       'Content-Type': 'application/json',
-      ...(token
-        ? { Authorization: `Bearer ${token}` } : {}),
       ...options.headers
     }
   };
@@ -72,9 +65,6 @@ async function apiRequest(endpoint, options = {}) {
       }
 
       if (!res.ok) {
-        if (owner && res.status === 401 && typeof window !== 'undefined') {
-          window.dispatchEvent(new Event('nova:owner-access-required'));
-        }
         const detail = data?.detail || data?.error || data?.message;
         const errorMsg = Array.isArray(detail)
           ? detail.map(error => `${error.loc?.slice(1).join('.') || 'Request'}: ${error.msg}`).join('; ')
@@ -106,16 +96,11 @@ async function apiRequest(endpoint, options = {}) {
 export const api = {
   systemOverview: days => apiRequest('/api/system/overview?days=' + days),
   switchAgent: (key,enabled) => apiRequest('/api/admin/agents/' + encodeURIComponent(key) + '/enabled', {method:'PUT',body:{enabled}}),
-  getSession: () => apiRequest('/api/user'),
   reconcilePayment: (ref,user) => apiRequest('/api/payment/reconcile/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user),{method:'POST'}),
   pendingCheckout: user => apiRequest('/api/payment/pending?user_id='+encodeURIComponent(user)),
   checkoutStatus: (ref,user) => apiRequest('/api/payment/status/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user)),
   releaseCheckout: (ref,user) => apiRequest('/api/payment/release/'+encodeURIComponent(ref)+'?user_id='+encodeURIComponent(user),{method:'POST'}),
-  getHealth: async () => {
-    const status = await apiRequest('/api/health');
-    accessMode = status.access_mode || null;
-    return status;
-  },
+  getHealth: () => apiRequest('/api/health'),
   getJobs: () => apiRequest('/api/admin/jobs'),
   retryJob: id => apiRequest('/api/admin/jobs/' + encodeURIComponent(id) + '/retry', {method:'POST'}),
   getRuntime: () => apiRequest('/api/admin/runtime'),

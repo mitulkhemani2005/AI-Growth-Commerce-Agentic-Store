@@ -15,12 +15,12 @@ function response() {
   };
 }
 
-test('proxy preserves queries and owner tokens and skips the ngrok browser warning', async t => {
+test('proxy preserves queries and drops legacy Nova access tokens', async t => {
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     assert.equal(url.pathname, '/api/cart');
     assert.equal(url.search, '?user_id=user_alex');
     assert.equal(options.headers['ngrok-skip-browser-warning'], 'true');
-    assert.equal(options.headers.authorization, 'Bearer owner-token');
+    assert.equal(options.headers.authorization, undefined);
     return Response.json({ items: [] });
   });
   const res = response();

@@ -136,7 +136,7 @@ def health():
     ai_ready = gpu["loaded"]
     return {"status": "ok" if not AI_ENABLED or ai_ready else "degraded", "name": "Nova",
             "payment_mode": PAYMENT_MODE, "payment_configured": PAYMENT_MODE == "demo" or payment_manager.client is not None,
-            "razorpay_test": RAZORPAY_TEST, "access_mode": "open" if access.open_access() else "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": ai_ready,
+            "razorpay_test": RAZORPAY_TEST, "access_mode": "open", "ai_enabled": AI_ENABLED, "ai_ready": ai_ready,
             "background_agents_enabled": background_worker._running, "gpu": gpu,
             "store_reset_available": access.store_reset_available(),
             "runtime_error": MODEL_UNAVAILABLE if AI_ENABLED and not ai_ready else None,
@@ -279,12 +279,9 @@ class SettingsRequest(RequestModel):
 # API Endpoints
 
 @app.get("/api/user")
-def get_user_profile(request: Request, user_id: str = "user_alex"):
-    user_id = request.state.user_id or user_id
+def get_user_profile(user_id: str = "user_alex"):
     user = cart_manager.get_user(user_id)
     if not user:
-        if request.state.user_id:
-            return {"user_id": user_id, "name": user_id, "email": "", "shipping_address": "", "auto_pay_enabled": False}
         # Return default fallback
         return {
             "user_id": user_id,
@@ -427,7 +424,7 @@ def create_order_from_review(req: RazorpayCreateOrderRequest, key: str | None = 
             raise HTTPException(409, "The bag changed. Review the current items and total before approving.")
         if cart["total_paise"] > 2500000:
             raise HTTPException(422, "AP2 is limited to ₹25,000. Choose standard checkout.")
-    if (access.secured() or req.ap2 or PAYMENT_MODE == "razorpay") and len(req.shipping_address) < 8:
+    if (req.ap2 or PAYMENT_MODE == "razorpay") and len(req.shipping_address) < 8:
         raise HTTPException(422, "Enter a delivery address before checkout.")
     # Groups keep order references distinct from phone or card numbers in chat.
     identity_hex = uuid.uuid4().hex.upper()
@@ -555,10 +552,10 @@ def settle(req: RazorpayVerifyPaymentRequest, *, provider_event=False):
     return result
 
 @app.get("/api/orders")
-def get_orders(request: Request, user_id: Optional[str] = None, limit: int = 50, offset: int = 0):
-    user = request.state.user_id or user_id or "user_alex"
+def get_orders(user_id: Optional[str] = None, limit: int = 50, offset: int = 0):
+    user = user_id or "user_alex"
     if user.upper() == "ALL":
-        raise HTTPException(403, "Use the authenticated owner endpoint.")
+        raise HTTPException(403, "Use /api/admin/orders to list all orders.")
     offset, limit = max(0, offset), max(1, min(limit, 100))
     if database.ENABLED:
         count, rows = database.orders_page(user, offset, limit)
@@ -579,18 +576,18 @@ def get_admin_all_orders():
 
 
 @app.get("/api/orders/{order_id}")
-def get_order_details(order_id: str, request: Request, user_id: str = "user_alex"):
+def get_order_details(order_id: str, user_id: str = "user_alex"):
     order = order_manager.get_order_by_id(order_id)
-    if not order or order.get("user_id") != (request.state.user_id or user_id):
+    if not order or order.get("user_id") != user_id:
         raise HTTPException(status_code=404, detail="Order not found")
     return public_order(order)
 
 @app.post("/api/orders/{order_id}/refund")
-def refund_order(order_id: str, request: Request, reason: Optional[str] = "Customer Request", user_id: Optional[str] = None):
+def refund_order(order_id: str, reason: Optional[str] = "Customer Request", user_id: Optional[str] = None):
     """
     Issues a refund on Razorpay Gateway and updates customer account & inventory.
     """
-    customer = request.state.user_id or user_id or "user_alex"
+    customer = user_id or "user_alex"
     order = order_manager.get_order_by_id(order_id)
     if not order or order["user_id"] != customer:
         raise HTTPException(404, "Order not found")
@@ -672,7 +669,7 @@ async def customer_chat_history(
     session_id: UUID | None = Header(default=None, alias="X-Nova-Chat-Session"),
 ):
     response.headers["Cache-Control"] = "no-store"
-    return await chat_sessions.customer_history(request.state.user_id or user_id, session_id, request.method == "DELETE")
+    return await chat_sessions.customer_history(user_id, session_id, request.method == "DELETE")
 
 
 @app.get("/api/admin/chat/history")
@@ -1411,7 +1408,7 @@ def pay_agent_salaries(req: AdminPaySalaryRequest):
 
 @app.post("/api/admin/salaries/update")
 def update_agent_salary(req: AdminUpdateSalaryRequest):
-    """Apply the authenticated owner's salary decision."""
+    """Apply a salary decision from Operations."""
     res = salary_manager.update_agent_salary(
         agent_name=req.agent_name, new_salary=req.new_salary, status=req.status or "Agreed",
         actor="Store Owner", offer_id=req.offer_id,
@@ -1515,7 +1512,7 @@ async def start_ceo_discussion(req: AdminCEODiscussionRequest):
 async def reset_store_complete():
     """Quiesce local workers and reset store records in one transaction."""
     if not access.store_reset_available():
-        raise HTTPException(403, "Store reset requires the local demo or Razorpay test profile.")
+        raise HTTPException(403, "Store reset requires demo or Razorpay Test Mode.")
     if background_worker.resetting:
         raise HTTPException(409, "Store reset is already in progress.")
     background_worker.resetting = True

@@ -42,26 +42,17 @@ test('reports an HTML warning page instead of treating it as API data', async ()
   await assert.rejects(api.getHealth(), /non-JSON response/);
 });
 
-test('open mode ignores stored tokens while server mode uses them', async () => {
+test('storefront and Operations requests ignore previously saved access tokens', async () => {
   globalThis.sessionStorage = { getItem: () => 'previous-token' };
   try {
-    let mode = 'open';
-    let authorization;
-    globalThis.fetch = async (url, options) => {
-      if (url === '/api/health') return Response.json({ access_mode: mode });
-      authorization = options.headers.Authorization;
-      return Response.json({});
+    globalThis.fetch = async (_url, options) => {
+      assert.equal(options.headers.Authorization, undefined);
+      return Response.json({ access_mode: 'server' });
     };
     await api.getHealth();
+    await api.getInventory();
     await api.getAdminOverview();
-    assert.equal(authorization, undefined);
-    mode = 'server';
-    await api.getHealth();
-    await api.getAdminOverview();
-    assert.equal(authorization, 'Bearer previous-token');
   } finally {
     delete globalThis.sessionStorage;
-    globalThis.fetch = async () => Response.json({ access_mode: 'open' });
-    await api.getHealth();
   }
 });

@@ -4,20 +4,20 @@ Nova is a local agentic commerce application with a separate React frontend, Fas
 
 ## Run from a fresh clone
 
-From the repository root, use Docker Engine 28 or newer with Docker Compose:
+From the repository root, copy `.env.docker.example` to `.env.docker` and set your Razorpay test key and secret. Then run Docker Compose:
 
 ```sh
-docker compose up --build -d --wait
+docker compose --env-file .env.docker up --build -d --wait
 ```
 
-Compose starts Nova and Ollama, and a one-time setup container downloads `qwen3:0.6b` if it is missing. The first run needs internet access and takes longer while the images and model download. The API uses open access and SQLite. Host ports are bound to loopback by default. Open [API docs](http://127.0.0.1:8000/docs) or check [model readiness](http://127.0.0.1:8000/api/ready). Ollama stays on the private Compose network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
+Compose starts Nova and Ollama, and a one-time setup container downloads `qwen3:0.6b` if it is missing. The first run needs internet access and takes longer while the images and model download. The API serves the public app and uses SQLite. Host ports are bound to loopback by default. Open [API docs](http://127.0.0.1:8000/docs) or check [model readiness](http://127.0.0.1:8000/api/ready). Ollama stays on the private Compose network. [Docker port publishing](https://docs.docker.com/engine/network/port-publishing/)
 
 ```sh
-docker compose logs ollama-model
-docker compose exec ollama ollama ps
+docker compose --env-file .env.docker logs ollama-model
+docker compose --env-file .env.docker exec ollama ollama ps
 ```
 
-The `nova-data` and `ollama-models` volumes keep store data and downloaded models across restarts and `docker compose down`. On a host with NVIDIA container support, add `-f compose.yaml -f compose.gpu.yaml` before `up` to grant Ollama GPU access. The base command works on CPU. For settings such as `NOVA_API_PORT` or `OLLAMA_MODEL`, copy `.env.docker.example` to `.env.docker` and pass `--env-file .env.docker`. [Ollama Docker hardware support](https://docs.ollama.com/docker)
+The `nova-data` and `ollama-models` volumes keep store data and downloaded models across restarts and `docker compose down`. On a host with NVIDIA container support, add `-f compose.yaml -f compose.gpu.yaml` before `up` to grant Ollama GPU access. The base command works on CPU. Set `NOVA_API_PORT` or `OLLAMA_MODEL` in `.env.docker` when needed. [Ollama Docker hardware support](https://docs.ollama.com/docker)
 
 ## Deploy the backend on Coolify
 
@@ -39,11 +39,10 @@ For a durable attachment, declare `shared-ai` as an external network in Ollama's
 
 1. Create a Git-based **Docker Compose** application on the Ollama server. Use the repository root as the base directory, `/compose.coolify.yaml` as the Compose location, and standard Compose deployment mode so Coolify generates proxy routing. Update the Compose location on any existing API-only Coolify deployment before redeploying.
 2. In **Domains**, select service `api` and enter `https://api.example.com:8000`, replacing the hostname with your API domain. Point DNS at the Coolify server. The `:8000` selects the internal port. Outside Coolify, use `https://api.example.com` on the standard HTTPS port. [Coolify Compose domains](https://coolify.io/docs/applications/builds/docker-compose#configure-public-services)
-3. In **Environment Variables**, set the runtime values below. The Coolify Compose file fixes access mode to `open` and does not require access tokens.
+3. In **Environment Variables**, set the runtime values below. The storefront, Operations, and Agent Office are public by default, as they are locally.
 
 | Variable | Value |
 | --- | --- |
-| `NOVA_ACCESS_MODE` | `open` |
 | `OLLAMA_BASE_URL` | `http://ollama:11434` |
 | `OLLAMA_MODEL` | `qwen3:0.6b` |
 | `FRONTEND_URL` | `https://ai-growth-commerce-agentic-store.vercel.app` or your exact frontend origin |
@@ -61,7 +60,7 @@ The storefront and Operations are on the Vercel frontend at `/` and `/admin`. Th
 
 Visitors and the five AI shoppers use Razorpay's hosted Test Mode checkout. Captured test payments update orders, stock, and the test treasury. Shoppers use the API's container-local address for their browser runner. The container needs outbound HTTPS access to Razorpay. Pause the automatic shopper schedule in Operations if needed.
 
-Open access lets visitors use the admin dashboard, view customer and order data, change inventory, and reset the test store. Use a database dedicated to this public project and enter only test customer information.
+Public access lets visitors use the admin dashboard, view customer and order data, change inventory, and reset the test store. Use a database dedicated to this public project and enter only test customer information.
 
 Set the Razorpay test key and secret before redeploying. Startup validates the test key prefix and requires the matching secret. If you configure `NOVA_TRUSTED_PROXY_IPS`, use the Coolify proxy's IP on the network it shares with the API.
 
@@ -97,10 +96,10 @@ To run this API-only configuration outside Coolify, use a private env file with 
 To run the storefront, Operations, and Agent Office locally with the bundled Ollama, include the web override:
 
 ```sh
-docker compose -f compose.yaml -f compose.web.yaml up --build -d --wait
+docker compose --env-file .env.docker -f compose.yaml -f compose.web.yaml up --build -d --wait
 ```
 
-Open [Nova on port 8080](http://127.0.0.1:8080/). The web image also contains Agent Office. Use `NOVA_DOCKER_API_TARGET=api-browser` for automated local Razorpay test buyers, which need Chromium.
+Open [Nova on port 8080](http://127.0.0.1:8080/). The web image also contains Agent Office. The default `api-browser` image includes Chromium for the same shopper checkout as Coolify.
 
 ## Start the project
 
@@ -109,7 +108,7 @@ Use two terminals from the project directory. Python 3.13+ and Node 20.19+ or 22
 **Terminal 1 — backend**
 
 ```powershell
-# Copy .env.example to .env only when .env does not already exist.
+# Copy .env.example to .env if needed, then fill in the Razorpay test credentials.
 uv run run.py
 ```
 
@@ -151,10 +150,9 @@ and forward it with `ngrok http 8000`. Keep both processes running.
 Set the Vercel server environment variable `NOVA_BACKEND_URL` to the ngrok HTTPS origin, without `/api`,
 and redeploy when it changes. The existing `VITE_API_BASE_URL` setting is supported as a server fallback.
 Vercel builds use relative browser API URLs regardless of that legacy setting.
-`frontend/api/backend.js` proxies `/api/*` and `/static/*`, preserves owner bearer tokens,
-and skips ngrok's browser warning so API calls return JSON and images return image bytes.
+`frontend/api/backend.js` proxies `/api/*` and `/static/*` and skips ngrok's browser warning so API calls return JSON and images return image bytes.
 Check `/api/health` on the Vercel domain: it must return JSON, not the SPA HTML.
-The proxy does not supply ngrok Basic Auth credentials. The local demo's public deployment limitations below still apply.
+The proxy does not supply ngrok Basic Auth credentials. Use only test store data on a publicly reachable backend.
 
 
 The provided local configuration uses the installed **qwen3:0.6b** model. Install it with `ollama pull qwen3:0.6b` on another machine. Ollama must be running on port 11434.
@@ -194,7 +192,7 @@ Background agents change the store: they audit and adjust prices, restock within
 Open **How it works** at `/system`. Drag to rotate the 3D map, select any of the six components, or follow Product search, Checkout or Refund step by step. A keyboard-accessible list is available if WebGL fails. The walkthrough illustrates the code paths. Graphs use live aggregates from `GET /api/system/overview?days=7` or `days=30`. Daily counts use UTC creation dates. Status counts cover all recorded orders, including completed orders. Inventory bars show current units. Model counters reset with the API process.
 
 1. FastAPI validates requests and scopes orders and carts to the signed-in customer in server mode. The public catalog omits wholesale costs. Operations uses a separate owner endpoint.
-2. When AI is enabled, Qwen selects a read-only store tool through native Ollama tool calling. Nova checks the tool and its arguments before running it. With AI disabled, Nova uses its built-in store lookups. The application renders prices, stock and orders from store data. Nova stores the last 24 messages per customer and keeps ordered product IDs for follow-ups, including “compare the first two” and “add the second one”. A request for checkout always goes to customer review. Owner chat has a separate read-only history and looks up inventory, sales, orders, treasury and agent activity. Each chat has a clear-history control. Local demo identity selection is for testing. Use protected access for real accounts. The Office dispatcher can pass a short task to an allowed specialist. File uploads, arbitrary SQL and third-party model overrides are disabled.
+2. When AI is enabled, Qwen selects a read-only store tool through native Ollama tool calling. Nova checks the tool and its arguments before running it. With AI disabled, Nova uses its built-in store lookups. The application renders prices, stock and orders from store data. Nova stores the last 24 messages per customer and keeps ordered product IDs for follow-ups, including “compare the first two” and “add the second one”. A request for checkout always goes to customer review. Owner chat has a separate read-only history and looks up inventory, sales, orders, treasury and agent activity. Each chat has a clear-history control. The profile picker selects shared test customers. The Office dispatcher can pass a short task to an allowed specialist. File uploads, arbitrary SQL and third-party model overrides are disabled.
 3. The backend uses the local Ollama chat endpoint with thinking disabled and bounded output. It checks for sensitive input, screens output, validates tool arguments and prioritizes interactive requests. The default waiting capacity is eight and admission timeout is 12 seconds. A rejected or unavailable model leaves catalog and checkout controls usable. Prompt filters are defense in depth. Authorization and business constraints must stay in application code.
 4. A payment intent binds an owner, an itemized quote, a delivery address and a 15-minute stock hold. The same idempotency key reuses a matching quote. A confirmed payment writes the order, stock change, treasury entry and event in a SQL transaction. An interrupted checkout can be checked from the bag. Demo holds can be released immediately.
 5. The embedded worker delivers events and scheduled work. From **Operations → Agent fleet**, review schedules, pause or resume specialists, request a cycle, and inspect failed deliveries.
@@ -211,7 +209,7 @@ SQLite is the default. The first local demo uses a copy of the repository’s JS
 
 ## Access and payments
 
-Open access is the default. Storefront profiles and Operations are available without sign-in. Visitors share the store's data and can modify it through the admin API. Use a trusted network or an authenticating reverse proxy. For built-in protection with `compose.yaml` or a native deployment, set `NOVA_ACCESS_MODE=server`, a unique `NOVA_ADMIN_TOKEN` and `NOVA_CUSTOMER_TOKENS` as a JSON object mapping user IDs to unique random tokens of at least 32 characters. Generate each with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. The frontend then presents the corresponding sign-in forms. Keep tokens out of Git and browser build variables.
+Nova uses the same public access locally and on Coolify. Visitors can switch between shared test profiles, use Operations and Agent Office, and change store data. Keep this public deployment on a dedicated test database.
 
 Payment verification, webhook signatures and server-side credential protection remain enabled. Live payment mode never charges synthetic shoppers and does not allow test-store resets. Shopper simulation can be enabled separately with `BUYER_SIMULATION_ENABLED=true`. For local payment testing only, explicitly set `PAYMENT_MODE=demo` or use the Razorpay test profile.
 
@@ -237,7 +235,7 @@ For a browser test on port 5173, start with an empty bag and ask Nova to “orde
 
 ### Protected gateway
 
-For a protected gateway configure protected access, SQL storage, `PAYMENT_MODE=razorpay`, test credentials and a separate `RAZORPAY_WEBHOOK_SECRET`. Register `POST /api/payment/webhook` for `payment.captured`, `refund.processed` and `refund.failed`. The server verifies raw-body signatures and persists deliveries before acknowledging them. It checks captured payment amount, currency and order with the gateway. A pending or uncertain refund pauses fulfillment. Reconcile late or missing captures and ambiguous refunds against provider records before taking further action. No live charge was used during development. AP2, zero-tax policy, carrier tracking and simulated shoppers are demonstrations.
+To exercise gateway webhooks with this project, use SQL storage, `PAYMENT_MODE=razorpay_test`, test credentials and a separate `RAZORPAY_WEBHOOK_SECRET`. Register `POST /api/payment/webhook` for `payment.captured`, `refund.processed` and `refund.failed`. The server verifies raw-body signatures and persists deliveries before acknowledging them. It checks captured payment amount, currency and order with the gateway. A pending or uncertain refund pauses fulfillment. Reconcile late or missing captures and ambiguous refunds against provider records before taking further action. No live charge was used during development. AP2, zero-tax policy, carrier tracking and simulated shoppers are demonstrations.
 
 ## Rebuild and verify
 

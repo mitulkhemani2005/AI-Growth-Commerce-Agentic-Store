@@ -2,31 +2,28 @@ services:
   api:
     build:
       context: .
-      target: ${NOVA_DOCKER_API_TARGET:-api}
+      target: ${NOVA_DOCKER_API_TARGET:-api-browser}
     ports:
       - target: 8000
         published: "${NOVA_API_PORT:-8000}"
-        host_ip: 127.0.0.1
+        host_ip: ${NOVA_BIND_IP:-127.0.0.1}
     depends_on:
       ollama-model:
         condition: service_completed_successfully
     environment:
       OLLAMA_BASE_URL: http://ollama:11434
       NOVA_OLLAMA_EXTERNAL: "true"
-      NOVA_DOCKER_LOOPBACK: "true"
       OLLAMA_MODEL: ${OLLAMA_MODEL:-qwen3:0.6b}
       OLLAMA_NUM_CTX: ${OLLAMA_NUM_CTX:-4096}
       AI_ENABLED: ${AI_ENABLED:-true}
       BACKGROUND_AGENTS_ENABLED: ${BACKGROUND_AGENTS_ENABLED:-true}
+      AGENT_CYCLE_TIMEOUT_SECONDS: ${AGENT_CYCLE_TIMEOUT_SECONDS:-180}
       BUYER_SIMULATION_ENABLED: ${BUYER_SIMULATION_ENABLED:-true}
       NOVA_WORKER_MODE: embedded
       NOVA_STORAGE: sql
       NOVA_DATABASE_URL: ${NOVA_DATABASE_URL:-}
-      NOVA_ACCESS_MODE: ${NOVA_ACCESS_MODE:-open}
-      NOVA_ADMIN_TOKEN: ${NOVA_ADMIN_TOKEN:-}
-      NOVA_CUSTOMER_TOKENS: ${NOVA_CUSTOMER_TOKENS:-}
       NOVA_TRUSTED_PROXY_IPS: ${NOVA_TRUSTED_PROXY_IPS:-127.0.0.1}
-      PAYMENT_MODE: ${PAYMENT_MODE:-razorpay}
+      PAYMENT_MODE: ${PAYMENT_MODE:-razorpay_test}
       RAZORPAY_KEY_ID: ${RAZORPAY_KEY_ID:-}
       RAZORPAY_KEY_SECRET: ${RAZORPAY_KEY_SECRET:-}
       RAZORPAY_WEBHOOK_SECRET: ${RAZORPAY_WEBHOOK_SECRET:-}

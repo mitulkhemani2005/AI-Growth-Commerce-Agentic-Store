@@ -79,37 +79,29 @@ def test_sales_deposit_and_profit_realization():
     assert summary_after["total_sales_revenue"] == order_total
 
 @pytest.mark.asyncio
-async def test_owner_sets_ceo_salary_and_accepts_only_the_current_specialist_offer(monkeypatch):
-    monkeypatch.setenv("NOVA_ACCESS_MODE", "server")
-    monkeypatch.setenv("NOVA_ADMIN_TOKEN", "a" * 32)
-    monkeypatch.setenv("NOVA_CUSTOMER_TOKENS", '{"buyer":"' + "b" * 32 + '"}')
+async def test_owner_sets_ceo_salary_and_accepts_only_the_current_specialist_offer():
     client = TestClient(app)
-    owner = {"Authorization": "Bearer " + "a" * 32}
-    customer = {"Authorization": "Bearer " + "b" * 32}
     update = "/api/admin/salaries/update"
     negotiate = "/api/admin/salaries/negotiate"
     ceo_rate = {"agent_name": "CEO Agent", "new_salary": 625.25}
-    assert client.post(update, headers=customer, json={**ceo_rate, "actor": "Store Owner"}).status_code == 401
-    assert client.put("/api/admin/inventory/restock-policy", headers=customer,
-                      json={"minimum": 2, "maximum": 8}).status_code == 401
     assert not (await ceo_agent._execute_ceo_tool("owner_set_ceo_salary", {"new_salary": 900})).get("success")
     assert not salary_manager.update_agent_salary("CEO", 900)["success"]
-    assert client.post(update, headers=owner, json=ceo_rate).is_success
+    assert client.post(update, json=ceo_rate).is_success
     saved = salary_manager.get_agent_salary("CEO")
     assert saved["current_salary"] == saved["salary_per_100_cycles"] == 625.25
     assert saved["negotiation_history"][0]["speaker"] == "Store Owner"
-    assert client.post(negotiate, headers=owner, json={"agent_name": "CEO", "proposed_salary": 700}).status_code == 400
+    assert client.post(negotiate, json={"agent_name": "CEO", "proposed_salary": 700}).status_code == 400
 
-    assert client.post(update, headers=owner, json={"agent_name": "Price Manager", "new_salary": 100}).is_success
+    assert client.post(update, json={"agent_name": "Price Manager", "new_salary": 100}).is_success
     request = {"agent_name": "Price Manager", "proposed_salary": 50}
-    stale = client.post(negotiate, headers=owner, json=request).json()
-    offer = client.post(negotiate, headers=owner, json=request).json()
+    stale = client.post(negotiate, json=request).json()
+    offer = client.post(negotiate, json=request).json()
     assert not offer["agreed"] and offer["final_salary"] == 90
     assert salary_manager.get_agent_salary("Price Manager")["current_salary"] == 100
     accepted = {"agent_name": "Price Manager", "new_salary": offer["final_salary"], "offer_id": offer["offer_id"]}
-    assert client.post(update, headers=owner, json={**accepted, "offer_id": stale["offer_id"]}).status_code == 409
-    assert client.post(update, headers=owner, json={**accepted, "new_salary": 50}).status_code == 409
-    assert client.post(update, headers=owner, json=accepted).is_success
+    assert client.post(update, json={**accepted, "offer_id": stale["offer_id"]}).status_code == 409
+    assert client.post(update, json={**accepted, "new_salary": 50}).status_code == 409
+    assert client.post(update, json=accepted).is_success
     assert salary_manager.get_agent_salary("Price Manager")["current_salary"] == 90
 
 

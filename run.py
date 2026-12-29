@@ -12,7 +12,7 @@ import uvicorn
 
 def bind_listener(host: str, port: int) -> socket.socket:
     """Reserve the port before application startup and hand it to Uvicorn."""
-    listener = socket.socket(socket.AF_INET6 if host == "::1" else socket.AF_INET, socket.SOCK_STREAM)
+    listener = socket.socket(socket.AF_INET6 if ":" in host else socket.AF_INET, socket.SOCK_STREAM)
     try:
         if os.name == "nt":
             listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
@@ -36,11 +36,12 @@ def main():
 
     host = os.getenv("HOST", "127.0.0.1")
     port = args.port if args.port is not None else int(os.getenv("PORT", "8000"))
-    if host not in {"127.0.0.1", "localhost", "::1"}:
-        raise SystemExit("The local launcher binds to loopback. Use a trusted TLS proxy and protected server mode for remote access.")
+    if host not in {"127.0.0.1", "localhost", "::1", "0.0.0.0", "::"}:
+        parser.error("Use a loopback or wildcard host so the AI shopper browser can reach the API.")
     if not 1 <= port <= 65535:
         parser.error("API port must be between 1 and 65535.")
-    address = f"http://{'[::1]' if host == '::1' else host}:{port}"
+    display_host = f"[{host}]" if ":" in host else host
+    address = f"http://{display_host}:{port}"
     try:
         listener = bind_listener(host, port)
     except OSError as exc:
@@ -52,7 +53,8 @@ def main():
         raise SystemExit(f"Cannot bind {address}. {exc.strerror or exc}") from None
 
     with listener:
-        os.environ["NOVA_LOCAL_API_URL"] = address
+        local_host = {"0.0.0.0": "127.0.0.1", "::": "[::1]"}.get(host, display_host)
+        os.environ["NOVA_LOCAL_API_URL"] = f"http://{local_host}:{port}"
         print(f"Nova API:      {address}")
         print(f"API docs:      {address}/docs")
         print(f"Frontend:      {os.getenv('FRONTEND_URL', 'http://127.0.0.1:5173')} (npm run dev in frontend/)")

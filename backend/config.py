@@ -11,7 +11,7 @@ load_dotenv(BASE_DIR / ".env")
 _mode = os.getenv("PAYMENT_MODE", "razorpay").strip().lower()
 RAZORPAY_TEST = _mode == "razorpay_test"
 _gateway = _mode in {"razorpay", "razorpay_test"}
-_profile = "gateway-test" if RAZORPAY_TEST else "gateway" if _gateway else ("store" if os.getenv("NOVA_ACCESS_MODE", "open") in {"open", "local"} else "server")
+_profile = "gateway-test" if RAZORPAY_TEST else "gateway" if _gateway else "store"
 DATA_DIR = Path(os.getenv("NOVA_DATA_DIR") or BASE_DIR / ".runtime" / _profile).resolve()
 if not os.getenv("NOVA_DATA_DIR") and not DATA_DIR.exists():
     import shutil

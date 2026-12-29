@@ -5,38 +5,13 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
-from backend import access, guardrails, inference_queue, ollama_loader
+from backend import guardrails, inference_queue, ollama_loader
 from backend.agent import commerce_agent
 
 client = TestClient(app)
 
 
-@pytest.mark.parametrize(("peer", "host", "enabled", "expected"), [
-    ("172.19.0.1", "127.0.0.1:8000", "true", 200),
-    ("172.19.0.2", "127.0.0.1:8000", "true", 403),
-    ("172.19.0.1", "other.example", "true", 403),
-    ("172.19.0.1", "127.0.0.1:8000", "false", 403),
-])
-def test_docker_loopback_accepts_only_the_gateway_and_a_local_host(monkeypatch, peer, host, enabled, expected):
-    monkeypatch.setenv("NOVA_DOCKER_LOOPBACK", enabled)
-    monkeypatch.setattr(access, "docker_gateway", lambda: "172.19.0.1")
-    docker_client = TestClient(app, client=(peer, 4000))
-    assert docker_client.get("/api/live", headers={"Host": host}).status_code == expected
-
-
-def test_scope_and_public_snapshot(monkeypatch):
-    monkeypatch.setenv("NOVA_ACCESS_MODE", "server")
-    monkeypatch.setenv("NOVA_CUSTOMER_TOKENS", json.dumps({"customer": "c" * 32}))
-    monkeypatch.setenv("NOVA_ADMIN_TOKEN", "a" * 32)
-    customer = {"Authorization": "Bearer " + "c" * 32}
-    assert client.get("/api/cart").status_code == 401
-    assert client.get("/api/user", headers=customer).json()["user_id"] == "customer"
-    assert client.get("/api/orders?user_id=other", headers=customer).status_code == 403
-    assert client.post("/api/cart/add", json={"user_id": "other"}, headers=customer).status_code == 403
-    for path in ["/api/admin/orders", "/api/v1/office/models", "/api/admin/jobs"]:
-        assert client.get(path, headers=customer).status_code == 401
-    assert client.post("/api/payment/agent-autopay", headers=customer).status_code == 403
-    assert client.post("/api/payment/card-checkout", headers=customer).status_code == 404
+def test_public_snapshot_omits_customer_and_payment_details():
     response = client.get("/api/system/overview?days=30")
     assert len(response.json()["orders"]) == 30 and len(response.json()["agents"]) == 7
     for field in ["user_id", "email", "shipping_address", "order_id", "payment_id", "customer_name"]:

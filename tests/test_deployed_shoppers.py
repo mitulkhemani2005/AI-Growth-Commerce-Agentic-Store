@@ -10,7 +10,6 @@ def test_deployed_shoppers_work_without_gateway_transactions(tmp_path):
     shutil.copy(root / "data" / "inventory.json", tmp_path / "inventory.json")
     env = os.environ.copy()
     env.update(NOVA_DATA_DIR=str(tmp_path), NOVA_STORAGE="sql", NOVA_DATABASE_URL="",
-               NOVA_ACCESS_MODE="open", NOVA_ADMIN_TOKEN="", NOVA_CUSTOMER_TOKENS="{}",
                PAYMENT_MODE="razorpay", RAZORPAY_KEY_ID="", RAZORPAY_KEY_SECRET="",
                RAZORPAY_WEBHOOK_SECRET="", BUYER_SIMULATION_ENABLED="true",
                AI_ENABLED="false", BACKGROUND_AGENTS_ENABLED="false")
