@@ -104,7 +104,7 @@ app.state.manual_tasks = set()
 app.middleware("http")(access.protect)
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=[origin.strip() for origin in os.getenv("CORS_ORIGINS", "http://localhost:5173,http://127.0.0.1:5173").split(",") if origin.strip()],
+    allow_origins=access.cors_origins(),
     allow_credentials=False,
     allow_methods=["*"],
     allow_headers=["*"],
@@ -121,7 +121,8 @@ def health():
         "model": configured_model(), "ready": False, "gpu_resident": False, "processor": "Disabled"
     }
     return {"status": "ok" if not AI_ENABLED or gpu["ready"] else "degraded", "name": "Nova",
-            "payment_mode": PAYMENT_MODE, "razorpay_test": RAZORPAY_TEST, "access_mode": "server" if access.secured() else "local", "ai_enabled": AI_ENABLED, "ai_ready": gpu["ready"],
+            "payment_mode": PAYMENT_MODE, "razorpay_test": RAZORPAY_TEST, "access_mode": access.access_mode(),
+            "ai_enabled": AI_ENABLED, "ai_ready": gpu["ready"],
             "background_agents_enabled": background_worker._running, "gpu": gpu,
             "store_reset_available": access.store_reset_available(),
             "runtime_error": getattr(app.state, "runtime_error", None),
@@ -1496,7 +1497,7 @@ async def start_ceo_discussion(req: AdminCEODiscussionRequest):
 async def reset_store_complete():
     """Quiesce local workers and reset store records in one transaction."""
     if not access.store_reset_available():
-        raise HTTPException(403, "Store reset requires the local demo or Razorpay test profile.")
+        raise HTTPException(403, "Store reset requires a demo or local Razorpay test profile.")
     if background_worker.resetting:
         raise HTTPException(409, "Store reset is already in progress.")
     background_worker.resetting = True

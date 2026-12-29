@@ -1,6 +1,9 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { Writable } from 'node:stream';
 import handler from '../api/backend.js';
+
+process.env.NOVA_BACKEND_URL = 'https://api.example.org';
 
 function response() {
   return {
@@ -26,15 +29,44 @@ test('proxy preserves queries and owner tokens and skips the ngrok browser warni
   assert.deepEqual(JSON.parse(res.body), { items: [] });
 });
 
-test('proxy forwards checkout JSON and backend validation failures', async t => {
+test('proxy forwards checkout JSON, origin, and idempotency keys', async t => {
   t.mock.method(globalThis, 'fetch', async (_url, options) => {
     assert.equal(options.method, 'POST');
     assert.deepEqual(JSON.parse(options.body), { quantity: -1 });
+    assert.equal(options.headers.origin, 'https://shop.example.org');
+    assert.equal(options.headers['idempotency-key'], 'review-1');
     return Response.json({ detail: 'Invalid quantity' }, { status: 422 });
   });
   const res = response();
-  await handler({ url: '/api/cart/add', method: 'POST', headers: { 'content-type': 'application/json' }, body: { quantity: -1 } }, res);
+  await handler({
+    url: '/api/payment/create-order', method: 'POST', body: { quantity: -1 },
+    headers: { 'content-type': 'application/json', origin: 'https://shop.example.org', 'idempotency-key': 'review-1' },
+  }, res);
   assert.equal(res.code, 422);
+});
+
+test('proxy forwards chat sessions and rate limit headers', async t => {
+  t.mock.method(globalThis, 'fetch', async (_url, options) => {
+    assert.equal(options.headers['x-nova-chat-session'], 'chat-1');
+    return Response.json({ detail: 'Slow down' }, { status: 429, headers: { 'Retry-After': '60' } });
+  });
+  const res = response();
+  await handler({ url: '/api/chat', method: 'POST', headers: { 'x-nova-chat-session': 'chat-1' } }, res);
+  assert.equal(res.code, 429);
+  assert.equal(res.headers['Retry-After'], '60');
+});
+
+test('proxy streams Office events', async t => {
+  const chunks = [];
+  const res = Object.assign(new Writable({
+    write(chunk, _encoding, done) { chunks.push(chunk.toString()); done(); },
+  }), response(), { flushHeaders() {} });
+  t.mock.method(globalThis, 'fetch', async () => new Response('data: ready\n\n', {
+    headers: { 'content-type': 'text/event-stream' },
+  }));
+  await handler({ url: '/api/v1/office/chat/stream', method: 'POST', headers: {} }, res);
+  assert.equal(res.code, 200);
+  assert.equal(chunks.join(''), 'data: ready\n\n');
 });
 
 test('proxy preserves binary image responses', async t => {

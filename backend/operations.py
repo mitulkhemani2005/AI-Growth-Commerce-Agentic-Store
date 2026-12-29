@@ -78,6 +78,7 @@ def system_overview(days: int = 7):
     return {"timestamp": now.isoformat(), "model": configured_model(), "payment_mode": PAYMENT_MODE,
             "engine": database.engine(), "worker": "external" if external() else "embedded",
             "running": fleet["is_running_24_7"], "gpu": bool(gpu.get("gpu_resident")), "ai_enabled": AI_ENABLED,
+            "ai_ready": bool(gpu.get("ready")), "processor": gpu.get("processor"),
             "gpu_percent": gpu.get("gpu_percent", 0), "guardrails": totals(),
             "inference": {k: inference.get(k, 0) for k in ("completed", "failed", "waiting", "last_queue_ms", "rejected")},
             "orders": [{"date": day, "count": counts[day]} for day in days_list],

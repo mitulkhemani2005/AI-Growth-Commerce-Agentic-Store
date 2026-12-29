@@ -64,7 +64,7 @@ async function apiRequest(endpoint, options = {}) {
       } else {
         data = await res.text();
         if (res.ok) {
-          throw new Error('Nova API returned a non-JSON response. Check the backend URL and ngrok connection.');
+          throw new Error('Nova API returned a non-JSON response. Check the configured backend URL.');
         }
       }
 

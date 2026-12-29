@@ -1,5 +1,8 @@
 {
   "$schema": "https://openapi.vercel.sh/vercel.json",
+  "installCommand": "npm ci && npm --prefix ../agents_office/frontend ci",
+  "buildCommand": "npm run build:all",
+  "outputDirectory": "dist",
   "functions": {
     "api/backend.js": { "maxDuration": 120 }
   },
@@ -11,6 +14,10 @@
     {
       "source": "/static/:path*",
       "destination": "/api/backend?__nova_path=static/:path*"
+    },
+    {
+      "source": "/.well-known/:path*",
+      "destination": "/api/backend?__nova_path=.well-known/:path*"
     },
     {
       "source": "/(.*)",

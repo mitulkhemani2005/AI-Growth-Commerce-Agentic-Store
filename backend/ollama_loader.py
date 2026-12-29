@@ -26,6 +26,7 @@ def model_options() -> dict[str, int]:
     options = {"num_ctx": int(os.getenv("OLLAMA_NUM_CTX", "4096"))}
     if configured_device() == "cpu":
         options["num_gpu"] = 0
+        options["num_thread"] = int(os.getenv("NOVA_OLLAMA_CPU_THREADS", "2"))
     return options
 
 def get_ollama_models_dir() -> Optional[str]:

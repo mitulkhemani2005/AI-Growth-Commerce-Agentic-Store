@@ -5,7 +5,7 @@ import { useStore } from '../../context/StoreContext';
 export default function Header({ currentView, setCurrentView }) {
   const { cart, currentUser, serviceStatus, setIsCartOpen, setIsOrdersOpen, setIsUserModalOpen } = useStore();
   return <>
-    <div className="announcement"><span>Thoughtfully selected. Intelligently managed.</span><span>{serviceStatus?.razorpay_test ? 'Razorpay test mode · No real charges' : serviceStatus?.payment_mode === 'razorpay' ? 'Razorpay checkout' : 'Demo workspace · Payments are simulated'}</span></div>
+    <div className="announcement"><span>{serviceStatus?.access_mode === 'public_demo' ? 'Shared public demo · Use sample data' : 'Thoughtfully selected. Intelligently managed.'}</span><span>{serviceStatus?.razorpay_test ? 'Razorpay test mode · No real charges' : serviceStatus?.payment_mode === 'razorpay' ? 'Razorpay checkout' : 'Demo workspace · Payments are simulated'}</span></div>
     <header className="site-header">
       <button className="brand" onClick={() => setCurrentView('store')} aria-label="Nova home"><span className="brand-symbol">✳</span>nova<span className="brand-period">.</span></button>
       <nav className="main-nav" aria-label="Main navigation">

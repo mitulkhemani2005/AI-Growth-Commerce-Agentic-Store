@@ -5,7 +5,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from backend.main import app
-from backend import guardrails, inference_queue, ollama_loader
+from backend import access, guardrails, inference_queue, ollama_loader
 from backend.agent import commerce_agent
 
 client = TestClient(app)
@@ -38,11 +38,63 @@ def test_scope_and_public_snapshot(monkeypatch):
     for path in ["/api/admin/orders", "/api/v1/office/models", "/api/admin/jobs"]:
         assert client.get(path, headers=customer).status_code == 401
     assert client.post("/api/payment/agent-autopay", headers=customer).status_code == 403
+    for path in ["/api/checkout", "/api/payment/create-order", "/api/payment/verify"]:
+        assert client.post(path, headers=customer).status_code == 403
     assert client.post("/api/payment/card-checkout", headers=customer).status_code == 404
     response = client.get("/api/system/overview?days=30")
     assert len(response.json()["orders"]) == 30 and len(response.json()["agents"]) == 7
     for field in ["user_id", "email", "shipping_address", "order_id", "payment_id", "customer_name"]:
         assert field not in response.text
+
+
+def test_protected_startup_rejects_simulated_payments(monkeypatch):
+    monkeypatch.setenv("NOVA_ACCESS_MODE", "server")
+    monkeypatch.setenv("NOVA_STORAGE", "sql")
+    monkeypatch.setenv("NOVA_ADMIN_TOKEN", "a" * 32)
+    monkeypatch.setenv("NOVA_CUSTOMER_TOKENS", json.dumps({"user_alex": "c" * 32}))
+    with pytest.raises(RuntimeError, match="Protected server mode requires PAYMENT_MODE=razorpay"):
+        access.check_config()
+
+
+def test_public_demo_opens_store_operations_and_office(monkeypatch):
+    remote = TestClient(app, base_url="https://api.example.org", client=("203.0.113.5", 54321))
+    assert remote.get("/api/inventory").status_code == 403
+    monkeypatch.setenv("NOVA_ACCESS_MODE", "public_demo")
+    monkeypatch.setenv("NOVA_ADMIN_TOKEN", "a" * 32)
+    monkeypatch.setattr(access, "_limits", {})
+
+    health = remote.get("/api/health").json()
+    assert health["access_mode"] == "public_demo"
+    assert health["payment_mode"] == "demo"
+    assert health["store_reset_available"]
+    assert remote.get("/api/inventory").json()["count"] > 0
+    assert remote.get("/api/user").status_code == 200
+    assert remote.get("/api/admin/runtime").status_code == 200
+    assert remote.get("/api/admin/buyers").json()["count"] == 5
+    assert remote.get("/api/v1/office/models").status_code == 200
+    assert remote.get("/api/payment/config").json()["key_id"] == ""
+    assert remote.post("/api/payment/webhook").status_code == 503
+    assert remote.post("/api/admin/reset-store", headers={"Origin": "https://other.example.org"}).status_code == 403
+    allowed = remote.get("/api/inventory", headers={"Origin": "http://localhost:5173"})
+    assert allowed.headers["access-control-allow-origin"] == "http://localhost:5173"
+
+    for _ in range(12):
+        assert remote.post("/api/admin/runtime/retry").status_code == 409
+    throttled = remote.post("/api/admin/runtime/retry")
+    assert throttled.status_code == 429
+    assert throttled.headers["retry-after"] == "60"
+    assert remote.get("/api/inventory").status_code == 200
+
+
+def test_public_demo_rejects_gateway_configuration(monkeypatch):
+    monkeypatch.setenv("NOVA_ACCESS_MODE", "public_demo")
+    monkeypatch.setenv("NOVA_STORAGE", "sql")
+    monkeypatch.setattr(access, "PAYMENT_MODE", "razorpay")
+    with pytest.raises(RuntimeError, match="Public demo requires PAYMENT_MODE=demo"):
+        access.check_config()
+    monkeypatch.setattr(access, "PAYMENT_MODE", "demo")
+    with pytest.raises(RuntimeError, match="Remove Razorpay credentials"):
+        access.check_config()
 
 
 def test_model_and_queue_boundaries(monkeypatch):

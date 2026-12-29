@@ -45,7 +45,7 @@ On Windows, legacy JSON writes use atomic replacement and briefly retry file-sha
 
 ### Coolify backend with the Vercel frontend
 
-Use the [Coolify deployment guide](COOLIFY_DEPLOYMENT.md) for the protected CPU-only stack with `qwen3:0.6b`, SQLite and demo payments.
+Use the [Coolify deployment guide](COOLIFY_DEPLOYMENT.md) for the public CPU-only demo and the protected production profile. Both run `qwen3:0.6b` and SQLite in the Compose stack.
 
 ### Vercel frontend with an ngrok backend
 
@@ -58,7 +58,7 @@ Vercel builds use relative browser API URLs regardless of that legacy setting.
 `frontend/api/backend.js` proxies `/api/*` and `/static/*`, preserves owner bearer tokens,
 and skips ngrok's browser warning so API calls return JSON and images return image bytes.
 Check `/api/health` on the Vercel domain: it must return JSON, not the SPA HTML.
-The proxy does not supply ngrok Basic Auth credentials. The local demo's public deployment limitations below still apply.
+Use the public demo or protected server profile when routing remote visitors through the proxy.
 
 
 The provided local configuration uses the installed **qwen3:0.6b** model. Install it with `ollama pull qwen3:0.6b` on another machine. Ollama must be running on port 11434.
@@ -106,7 +106,7 @@ Open **How it works** at `/system`. Drag to rotate the 3D map, select any of the
 
 ## Storage and recovery
 
-SQLite is the default. The first local demo uses a copy of the repository’s JSON seed in `.runtime/store`. The active database is `.runtime/store/nova.sqlite3`. Protected demo and gateway defaults use separate `.runtime/server` and `.runtime/gateway` directories and copy only the catalog. A custom `NOVA_DATA_DIR` must contain a valid `inventory.json` before the first start. Never share a directory or database across demo and gateway environments.
+SQLite is the default. The first local demo uses a copy of the repository’s JSON seed in `.runtime/store`. The public demo and protected gateway use `.runtime/public-demo` and `.runtime/gateway` respectively and copy only the catalog. Each active directory contains its own `nova.sqlite3`. A custom `NOVA_DATA_DIR` must contain a valid `inventory.json` before the first start. Never share a directory or database across demo and gateway environments.
 
 - Set `NOVA_DATABASE_URL` to a dedicated PostgreSQL connection string for PostgreSQL. Leave it empty for SQLite. Both use the schema in `backend/schema.sql`. The first startup imports missing collections and verifies their contents. Existing SQL records take precedence on restart.
 - Orders, users, inventory and payment intents are keyed entities with JSON bodies and indexed fields. Agent state and other collections use JSON documents. The ledger records integer paise. Some operations still read whole collections and serialize writes. Measure before scaling.
@@ -116,7 +116,7 @@ SQLite is the default. The first local demo uses a copy of the repository’s JS
 
 ## Access and payments
 
-Default local mode is for a trusted loopback demo. An optional `NOVA_ADMIN_TOKEN` protects Operations and Office. For protected use, configure `NOVA_ACCESS_MODE=server`, a unique owner token and `NOVA_CUSTOMER_TOKENS` as a JSON object mapping user IDs to unique random tokens of at least 32 characters. Generate each token separately with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Enter tokens in the corresponding sign-in forms. Keep values out of Git and browser build variables. The launcher binds to loopback. Public exposure needs TLS, identity lifecycle management, a trusted proxy, shared request limits, backup and recovery drills, and a privacy review of publicly visible aggregates.
+Default local mode provides a loopback demo. An optional `NOVA_ADMIN_TOKEN` protects Operations and Office. Set `NOVA_ACCESS_MODE=public_demo` and `PAYMENT_MODE=demo` for a shared public demo with simulated checkout, token-free access and its own SQLite store. For protected use, configure `NOVA_ACCESS_MODE=server`, `PAYMENT_MODE=razorpay`, a unique owner token and `NOVA_CUSTOMER_TOKENS` as a JSON object mapping user IDs to unique random tokens of at least 32 characters. Generate each token separately with `python -c "import secrets; print(secrets.token_urlsafe(32))"`. Enter tokens in the corresponding sign-in forms. Keep values out of Git and browser build variables.
 
 ### Test Razorpay with customer approval
 
